@@ -44,7 +44,7 @@ export default function App(): ReactNode {
   useEffect(() => { applyTheme(theme) }, [theme])
 
   // Для конструкторов и справочника освобождаем рабочую область.
-  const toolMode = useProject((s) => { const k = s.tabs.find((t) => t.id === s.activeId)?.kind; return k === 'ref' || k === 'ui' || k === 'web' })
+  const toolMode = useProject((s) => { const k = s.tabs.find((t) => t.id === s.activeId)?.kind; return k === 'ref' || k === 'ui' || k === 'web' || k === 'blocks' })
   const fullscreen = useUi((s) => s.fullscreen)
   const savedSide = useRef<boolean | null>(null)
   useEffect(() => {

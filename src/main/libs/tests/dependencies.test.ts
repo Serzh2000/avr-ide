@@ -156,3 +156,25 @@ test('старая AsyncTCP (папка AsyncTCP) не заменяет акту
     await rm(work, { recursive: true, force: true })
   }
 })
+
+test('Servo.h: на Uno берётся Servo, а не ServoESP32; на ESP32 — наоборот', async () => {
+  const { findArchShadowed, pinArgs } = await import('../shadowing')
+  const work = await mkdtemp(join(tmpdir(), 'avride-arch-test-'))
+  try {
+    const user = join(work, 'user', 'libraries')
+    const builtin = join(work, 'data', 'libraries')
+    const put = async (file: string, text: string) => { await mkdir(dirname(file), { recursive: true }); await writeFile(file, text) }
+    await put(join(user, 'ServoESP32', 'library.properties'), 'name=ServoESP32\nversion=1.1.1\narchitectures=esp32\n')
+    await put(join(user, 'ServoESP32', 'src', 'Servo.h'), '')
+    await put(join(builtin, 'Servo', 'library.properties'), 'name=Servo\nversion=1.2.2\narchitectures=avr,megaavr,sam,samd,nrf52,stm32f4,mbed,mbed_nano,mbed_portenta,mbed_rp2040,renesas,renesas_portenta,renesas_uno\n')
+    await put(join(builtin, 'Servo', 'src', 'Servo.h'), '')
+    const avr = await findArchShadowed([user, builtin], 'avr')
+    assert.deepEqual(pinArgs(avr), ['--library', join(builtin, 'Servo')])
+    assert.deepEqual(avr[0].others.map((o) => o.name), ['ServoESP32'])
+    const esp = await findArchShadowed([user, builtin], 'esp32')
+    assert.deepEqual(pinArgs(esp), ['--library', join(user, 'ServoESP32')])
+    assert.deepEqual(await findArchShadowed([user], 'esp8266'), [])
+  } finally {
+    await rm(work, { recursive: true, force: true })
+  }
+})

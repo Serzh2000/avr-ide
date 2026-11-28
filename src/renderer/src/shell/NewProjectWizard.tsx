@@ -281,9 +281,10 @@ function BoardStep({ sel, setSel }: { sel: string; setSel: (f: string) => void }
   )
 }
 
-function NameStep({ board, fqbnTail, name, setName, touch, parent, base, pickFolder, error, checking, onEnter }: {
+function NameStep({ board, fqbnTail, name, setName, touch, parent, base, pickFolder, error, checking, onEnter, mode, setMode }: {
   board: string; fqbnTail: string; name: string; setName: (v: string) => void; touch: () => void; parent: string; base: string
   pickFolder: () => void; error: string | null; checking: boolean; onEnter: () => void
+  mode: 'code' | 'blocks'; setMode: (m: 'code' | 'blocks') => void
 }): ReactNode {
   const input = useRef<HTMLInputElement>(null)
   useEffect(() => { input.current?.focus(); input.current?.select() }, [])
@@ -301,6 +302,17 @@ function NameStep({ board, fqbnTail, name, setName, touch, parent, base, pickFol
         <div id="wz-name-msg" data-testid="wz-name-msg" className={'form-hint' + (error ? ' err' : '')} role={error ? 'alert' : undefined}>
           {error ?? (checking ? 'Проверяю…' : 'Латинские буквы, цифры, «_» и «-». Это имя папки и главного файла.')}
         </div>
+      </div>
+
+      <div className="form-row">
+        <div className="form-label">Как программировать</div>
+        <div className="form-field">
+          <div className="seg wz-mode" role="group" aria-label="Как программировать">
+            <button type="button" className={mode === 'blocks' ? 'on' : ''} aria-pressed={mode === 'blocks'} data-testid="wz-mode-blocks" onClick={() => setMode('blocks')}>Блоками</button>
+            <button type="button" className={mode === 'code' ? 'on' : ''} aria-pressed={mode === 'code'} data-testid="wz-mode-code" onClick={() => setMode('code')}>Кодом</button>
+          </div>
+        </div>
+        <div className="form-hint">{mode === 'blocks' ? 'Программа собирается из блоков, как в Scratch; код Arduino пишется сам и виден рядом.' : 'Скетч на C++ с Arduino API. Блоки можно включить позже во вкладке «Блоки».'}</div>
       </div>
 
       <div className="form-row">
@@ -369,6 +381,7 @@ function Wizard(): ReactNode {
     if (best) setFqbnState(best.fqbn)
   }, [rows, chosen, fqbn])
   const [name, setName] = useState('')
+  const [mode, setMode] = useState<'code' | 'blocks'>(() => { try { return localStorage.getItem('avride.newProjectMode') === 'blocks' ? 'blocks' : 'code' } catch { return 'code' } })
   const [touched, setTouched] = useState(false)
   const [parent, setParent] = useState('')
   const [base, setBase] = useState('')
@@ -445,9 +458,14 @@ function Wizard(): ReactNode {
   const create = async (): Promise<void> => {
     if (!canCreate) return
     setBusy(true); setErr(null)
+    try { localStorage.setItem('avride.newProjectMode', mode) } catch { /* без localStorage */ }
     const e = await useProject.getState().createProject(name, parent || undefined, fqbn)
     // Оболочка при открытии проекта перерисовывается (мастер размонтируется) — закрываем независимо от этого
-    if (!e) { close(); return }
+    if (!e) {
+      close()
+      if (mode === 'blocks') useProject.getState().openPanel('blocks')
+      return
+    }
     if (!alive.current) return
     setBusy(false)
     setErr(e)
@@ -491,7 +509,7 @@ function Wizard(): ReactNode {
             <div className="wz-choose-board" hidden={showInstall}><BoardStep sel={fqbn} setSel={setFqbn} /></div>
           ) : (
             <NameStep board={boardTitle} fqbnTail={optN ? ` (${fqbn.split(':').slice(3).join(':')})` : ''} name={name} setName={setName} touch={() => { setTouched(true); setErr(null) }} parent={parent} base={base}
-              pickFolder={() => void pickFolder()} error={nameError} checking={checking} onEnter={() => void create()} />
+              pickFolder={() => void pickFolder()} error={nameError} checking={checking} onEnter={() => void create()} mode={mode} setMode={setMode} />
           )}
           {err && <div className="field-error">{err}</div>}
         </div>

@@ -6,7 +6,8 @@ import { findCli, INSTALL_HELP, statusFromPath } from './binary'
 import { setCliPath } from '../files/store'
 import { hasUploadDefaults, SKETCH_YAML } from '../files/sketchyaml'
 import { parseBoardDetails } from './details'
-import { findShadowedLibraries, pinArgs, shadowNote } from '../libs/shadowing'
+import { findArchShadowed, findShadowedLibraries, pinArgs, shadowNote } from '../libs/shadowing'
+import type { ShadowedLibrary } from '../libs/shadowing'
 import { isBaud, isCoreId, isFqbn, isLibName, isPort, isQuery, isUrl } from './validate'
 import type { BoardDetails, BoardEntry, CliResult, CliStatus, CoreInfo, EspUrlsStatus, LibInfo, OpKind, PortInfo } from './types'
 
@@ -76,11 +77,11 @@ let preparing = 0
 let cancelOnStart = false
 
 /** Подготовка сборки (async) до startOp: отмена в это окно не теряется. */
-async function withPreparedBuild(start: (pin: { args: string[]; note?: string }) => CliResult<{ opId: number }>): Promise<CliResult<{ opId: number }>> {
+async function withPreparedBuild(fqbn: string, start: (pin: { args: string[]; note?: string }) => CliResult<{ opId: number }>): Promise<CliResult<{ opId: number }>> {
   if (preparing === 0) cancelOnStart = false
   preparing++
   let pin: { args: string[]; note?: string }
-  try { pin = await pinnedLibraries() } finally { preparing-- }
+  try { pin = await pinnedLibraries(fqbn) } finally { preparing-- }
   const r = start(pin)
   if (cancelOnStart && r.ok && current) {
     cancelOnStart = false
@@ -91,22 +92,44 @@ async function withPreparedBuild(start: (pin: { args: string[]; note?: string })
   return r
 }
 
-let userDirCache: { bin: string; dir: string | undefined; at: number } | null = null
+let userDirCache: { bin: string; dir: string | undefined; data: string | undefined; at: number } | null = null
 
-/** Закрепить актуальные сетевые библиотеки, если рядом лежат старые копии с тем же заголовком (см. libs/shadowing). */
-async function pinnedLibraries(): Promise<{ args: string[]; note?: string }> {
+/**
+ * Закрепить нужные библиотеки (см. libs/shadowing): актуальные сетевые, если рядом лежат старые копии,
+ * и подходящие плате, если заголовок перехватывает библиотека для другой платы (ServoESP32 вместо Servo на Uno).
+ */
+async function pinnedLibraries(fqbn: string): Promise<{ args: string[]; note?: string }> {
   try {
     const f = findCli()
     if (!f) return { args: [] }
     if (!userDirCache || userDirCache.bin !== f.path || Date.now() - userDirCache.at > 5 * 60_000) {
-      const r = await capture(f.path, ['config', 'get', 'directories.user'], undefined, 8000)
-      const dir = r.code === 0 ? r.stdout.trim().split(/\r?\n/)[0]?.trim() : ''
-      userDirCache = { bin: f.path, dir: dir || undefined, at: Date.now() }
+      const first = async (key: string): Promise<string> => {
+        const r = await capture(f.path, ['config', 'get', key], undefined, 8000)
+        return r.code === 0 ? r.stdout.trim().split(/\r?\n/)[0]?.trim() ?? '' : ''
+      }
+      const [dir, data] = await Promise.all([first('directories.user'), first('directories.data')])
+      userDirCache = { bin: f.path, dir: dir || undefined, data: data || undefined, at: Date.now() }
     }
-    if (!userDirCache.dir) return { args: [] }
-    const shadowed = await findShadowedLibraries(join(userDirCache.dir, 'libraries'))
-    if (!shadowed.length) return { args: [] }
-    return { args: pinArgs(shadowed), note: 'Найдены старые копии сетевых библиотек — для сборки закреплены актуальные версии.\n' + shadowNote(shadowed) }
+    const notes: string[] = []
+    const all: ShadowedLibrary[] = []
+    if (userDirCache.dir) {
+      const shadowed = await findShadowedLibraries(join(userDirCache.dir, 'libraries'))
+      if (shadowed.length) {
+        all.push(...shadowed)
+        notes.push('Найдены старые копии сетевых библиотек — для сборки закреплены актуальные версии.\n' + shadowNote(shadowed))
+      }
+    }
+    const arch = fqbn.split(':')[1] ?? ''
+    const roots = [userDirCache.dir && join(userDirCache.dir, 'libraries'), userDirCache.data && join(userDirCache.data, 'libraries')].filter((x): x is string => !!x)
+    if (arch && roots.length) {
+      const byArch = await findArchShadowed(roots, arch)
+      if (byArch.length) {
+        all.push(...byArch)
+        notes.push('Библиотеки для другой платы не используются:\n' + shadowNote(byArch))
+      }
+    }
+    if (!all.length) return { args: [] }
+    return { args: pinArgs(all), note: notes.join('\n') }
   } catch {
     return { args: [] }
   }
@@ -489,7 +512,7 @@ export function registerCliIpc(): void {
     const s = sketchDir(path)
     if (!s.ok) return fail(s.error)
     // -v: arduino-cli печатает этапы («Compiling core…»); длинные строки с командами компилятора отбрасываются в startOp
-    return withPreparedBuild((pin) => startOp(e.sender, 'compile', ['compile', '-v', '--fqbn', fqbn, ...pin.args, '--no-color', s.dir], pin.note))
+    return withPreparedBuild(fqbn, (pin) => startOp(e.sender, 'compile', ['compile', '-v', '--fqbn', fqbn, ...pin.args, '--no-color', s.dir], pin.note))
   })
 
   // port === null — прошивка без порта (ST-Link/DFU, режим BOOTSEL у RP2040): флаг --port не передаётся
@@ -507,7 +530,7 @@ export function registerCliIpc(): void {
       }
     }
     // compile --upload: собирает (если нужно) и прошивает за один вызов
-    return withPreparedBuild((pin) => startOp(e.sender, 'upload', ['compile', '--upload', '-v', '--fqbn', fqbn, ...pin.args, ...(port ? ['--port', port] : []), '--no-color', s.dir], pin.note))
+    return withPreparedBuild(fqbn, (pin) => startOp(e.sender, 'upload', ['compile', '--upload', '-v', '--fqbn', fqbn, ...pin.args, ...(port ? ['--port', port] : []), '--no-color', s.dir], pin.note))
   })
 
   ipcMain.handle('cli:cancel', () => {

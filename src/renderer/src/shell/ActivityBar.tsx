@@ -26,6 +26,7 @@ const GROUPS: Group[] = [
     { id: 'ref', icon: 'book', label: 'Справочник', title: 'Справочник по функциям, платам и распиновке (F1)', tab: 'ref' }
   ] },
   { id: 'tools', title: 'Конструкторы', items: [
+    { id: 'blocks', icon: 'blocks', label: 'Блоки', title: 'Программа из блоков, как в Scratch: код Arduino пишется сам', tab: 'blocks' },
     // Один вход для пульта ESPUI и своей страницы HTML/CSS: что именно собирать, спрашивает мастер
     { id: 'page', icon: 'web', label: 'Страница', title: 'Веб-страница для телефона: управлять платой по Wi‑Fi. Мастер проведёт по шагам', tabs: ['ui', 'web'], run: openPageSmart }
   ] }

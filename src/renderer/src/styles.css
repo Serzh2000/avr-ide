@@ -1182,3 +1182,7 @@ select.select.small, select.select.compact { height: var(--ctl-h-sm); min-height
 .src-row .src-state { display: inline-grid; place-items: center; width: 28px; height: 28px; }
 .src-row-line { padding-right: var(--sp-4); gap: var(--sp-2); }
 .wz-core-btns { gap: var(--sp-4); }
+
+/* Мастер нового проекта: «Блоками / Кодом» — компактный переключатель */
+.wizard .wz-mode { display: inline-flex; width: auto; margin: 0; align-self: flex-start; }
+.wizard .wz-mode button { flex: none; white-space: nowrap; padding: var(--sp-2) var(--sp-5); }

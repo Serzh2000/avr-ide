@@ -7,6 +7,7 @@ import { ALL_PLATFORMS } from '../reference/types'
 import { useBuild } from '../build/useBuild'
 import ReferencePanel from '../reference/ReferencePanel'
 import UiBuilder from '../uibuilder/UiBuilder'
+import BlocksView from '../blocks/BlocksView'
 import WebDesigner from '../webdesign/WebDesigner'
 import { openReference } from './commands'
 import { FileIcon, Icon } from './icons'
@@ -36,6 +37,7 @@ const TITLES: Record<string, { title: string; icon: IconName }> = {
   ref: { title: 'Справочник', icon: 'book' },
   ui: { title: 'Конструктор ESPUI', icon: 'layout' },
   web: { title: 'Веб-дизайнер', icon: 'web' },
+  blocks: { title: 'Блоки', icon: 'blocks' },
   settings: { title: 'Настройки', icon: 'gear' },
   example: { title: 'Пример', icon: 'code' },
   pins: { title: 'Выводы и тактирование', icon: 'board' }
@@ -258,6 +260,7 @@ export default function EditorArea(): ReactNode {
         )}
         {has('ref') && <div className="view scroll-host" hidden={activeId !== 'ref'}><ReferencePanel initialQuery={refQuery} platform={platform ?? undefined} sketchCode={sketchCode} /></div>}
         {has('ui') && <div className="view" hidden={activeId !== 'ui'}>{needsEsp(host.platform) ? <NotEspStub tool="Конструктор ESPUI" platform={host.platform} /> : <UiBuilder host={host} />}</div>}
+        {has('blocks') && <div className="view" hidden={activeId !== 'blocks'}><BlocksView /></div>}
         {has('web') && <div className="view" hidden={activeId !== 'web'}><WebDesigner host={proMode ? undefined : host} fqbn={proMode ? undefined : fqbn} /></div>}
         {has('example') && <div className="view" hidden={activeId !== 'example'}><ExampleView /></div>}
         {has('pins') && <div className="view" hidden={activeId !== 'pins'}><PinsView /></div>}

@@ -5,6 +5,7 @@
 | Electron | MIT (текст — LICENSE.electron.txt) | оболочка приложения |
 | Monaco Editor | MIT | редактор кода |
 | React, Zustand | MIT | интерфейс |
+| Blockly (Google / Raspberry Pi Foundation) | Apache-2.0, см. blockly-LICENSE.txt | вкладка «Блоки»: блочное программирование |
 | ESPUI (фронтенд, s00500/ESPUI) | MIT, см. ESPUI-LICENSE.txt | живое превью конструктора ESPUI |
 | arduino-cli (Arduino SA) | GPL-3.0 или коммерческая, см. arduino-cli-LICENSE.txt | сборка и прошивка; поставляется отдельным исполняемым файлом `arduino-cli.exe` рядом с приложением. Исходный код: https://github.com/arduino/arduino-cli |
 

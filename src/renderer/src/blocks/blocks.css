@@ -1,0 +1,25 @@
+/* Вкладка «Блоки» */
+.blk { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.blk-msg { align-items: center; justify-content: center; text-align: center; gap: var(--sp-4); padding: var(--sp-7); color: var(--fg-dim); }
+.blk-msg h2 { margin: 0; color: var(--fg); font-size: 18px; }
+.blk-msg p { max-width: 56ch; line-height: 1.5; margin: 0; }
+.blk-acts { display: flex; gap: var(--sp-3); margin-top: var(--sp-3); }
+.blk-bar { flex: none; display: flex; align-items: center; gap: var(--sp-4); padding: var(--sp-3) var(--sp-5); border-bottom: 1px solid var(--border); }
+.blk-board { color: var(--fg-dim); }
+.blk-board b { color: var(--fg); font-weight: 600; }
+.blk-spacer { flex: 1; }
+.blk-warn { color: var(--warn); font-size: var(--fs-3); }
+.blk-banner { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); padding: var(--sp-3) var(--sp-5); background: var(--accent-soft); border-bottom: 1px solid var(--border); }
+.blk-main { flex: 1; min-height: 0; display: flex; }
+.blk-ws { flex: 1; min-width: 0; position: relative; }
+.blk-code { flex: none; width: min(38%, 460px); min-width: 260px; border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+.blk-code-head { flex: none; padding: var(--sp-3) var(--sp-5); font-weight: 600; border-bottom: 1px solid var(--border); }
+.blk-dim { color: var(--fg-dim); font-weight: 400; }
+.blk-libs { margin: 0; padding: var(--sp-3) var(--sp-5); color: var(--fg-dim); font-size: var(--fs-3); border-bottom: 1px solid var(--border); }
+.blk-pre { flex: 1; margin: 0; overflow: auto; padding: var(--sp-4) var(--sp-5); font-family: var(--font-mono, Consolas, monospace); font-size: 12.5px; line-height: 1.5; color: var(--fg); white-space: pre; user-select: text; }
+@media (max-width: 900px) {
+  .blk-main { flex-direction: column; }
+  .blk-code { width: auto; min-width: 0; height: 36%; border-left: 0; border-top: 1px solid var(--border); }
+}
+/* Подписи категорий Blockly — шрифт интерфейса */
+.blk .blocklyTreeLabel { font-family: inherit; }

@@ -74,3 +74,48 @@ export function pinArgs(shadowed: ShadowedLibrary[]): string[] {
 export function shadowNote(shadowed: ShadowedLibrary[]): string {
   return shadowed.map((s) => `${s.header}: используется ${s.preferred.name} ${s.preferred.version}; старые копии не используются: ${s.others.map((o) => `${o.name}${o.version ? ' ' + o.version : ''}`).join(', ')}`).join('\n')
 }
+
+/** Заголовки, которые дают несколько библиотек под разные архитектуры (Servo.h: Servo для AVR, ServoESP32 для ESP32). */
+export const ARCH_HEADERS: readonly string[] = ['Servo.h']
+
+/** Подходит ли библиотека для архитектуры платы (поле architectures в library.properties). */
+export function archMatches(architectures: string, arch: string): boolean {
+  const list = architectures.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+  return !list.length || list.includes('*') || list.includes(arch.toLowerCase())
+}
+
+/**
+ * Библиотека под другую архитектуру перехватывает заголовок у подходящей (на Uno ServoESP32 вместо Servo).
+ * Ищем в папках библиотек (пользовательской и встроенной Arduino15/libraries) и закрепляем подходящую.
+ */
+export async function findArchShadowed(libraryDirs: string[], arch: string, headers: readonly string[] = ARCH_HEADERS): Promise<ShadowedLibrary[]> {
+  const found = new Map<string, Array<InstalledProvider & { ok: boolean }>>(headers.map((h) => [h, []]))
+  for (const root of libraryDirs) {
+    let dirs: string[] = []
+    try {
+      dirs = (await readdir(root, { withFileTypes: true })).filter((e) => e.isDirectory() && !e.name.startsWith('.')).map((e) => e.name)
+    } catch {
+      continue
+    }
+    for (const folder of dirs.slice(0, 2000)) {
+      const dir = join(root, folder)
+      for (const h of headers) {
+        if (!(await isFile(join(dir, 'src', h))) && !(await isFile(join(dir, h)))) continue
+        let p: Record<string, string> = {}
+        try { p = props(await readFile(join(dir, 'library.properties'), 'utf8')) } catch { /* без library.properties */ }
+        found.get(h)!.push({ name: p['name'] || folder, version: p['version'] || '', dir, ok: archMatches(p['architectures'] ?? '*', arch) })
+      }
+    }
+  }
+  const out: ShadowedLibrary[] = []
+  for (const h of headers) {
+    const list = found.get(h)!
+    const base = h.replace(/\.h$/i, '').toLowerCase()
+    // подходящая: сначала с именем как у заголовка («Servo»), потом любая совместимая
+    const good = list.filter((l) => l.ok)
+    const preferred = good.find((l) => l.name.toLowerCase() === base) ?? good[0]
+    const others = list.filter((l) => !l.ok)
+    if (preferred && others.length) out.push({ header: h, preferred: { name: preferred.name, version: preferred.version, dir: preferred.dir }, others: others.map(({ name, version, dir }) => ({ name, version, dir })) })
+  }
+  return out
+}

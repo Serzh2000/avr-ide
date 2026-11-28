@@ -10,7 +10,7 @@ import { baseName, normPath, samePath } from './problems'
 
 import type { UtilityTab } from './ui'
 
-export type TabKind = UtilityTab | 'file' | 'ref' | 'ui' | 'web' | 'settings' | 'example' | 'pins'
+export type TabKind = UtilityTab | 'file' | 'ref' | 'ui' | 'web' | 'blocks' | 'settings' | 'example' | 'pins'
 export interface Tab { id: string; kind: TabKind; path?: string }
 export interface Doc { content: string; saved: string; mtime: number }
 export interface Reveal { path: string; line: number; column?: number; nonce: number }
