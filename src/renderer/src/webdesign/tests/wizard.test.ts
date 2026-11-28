@@ -8,7 +8,7 @@ function starter(platform: wd.Platform, id: string): wd.WizardSpec {
   const spec = wd.defaultWizardSpec(platform)
   const st = wd.WIZ_STARTERS.find((s) => s.id === id)!
   spec.title = st.title2
-  st.kinds.forEach((k, i) => spec.items.push(wd.newWizItem(platform, k, spec.items, st.labels?.[i])))
+  spec.items = wd.starterItems(platform, st)
   return spec
 }
 

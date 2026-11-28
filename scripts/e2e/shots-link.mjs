@@ -42,7 +42,7 @@ const setTheme = async (t) => {
 try {
   await openRecent({ page }, 'Link1')
   // Подготовка: страница с датчиком, связанным с temperature
-  await page.click('[data-testid=act-web]')
+  await page.eval("window.__avrStores.useProject.getState().openPanel('web')")
   await page.waitExists('.wd-pal-item')
   await page.click({ sel: '.wd-pal-item', text: 'Датчик' })
   await page.click({ sel: '.wd-ins-tabs [role=tab]', text: 'Связь' })
@@ -55,7 +55,7 @@ try {
     for (const theme of themes) {
       console.log(`ширина ${w}, тема ${theme}`)
       await setTheme(theme)
-      await page.click('[data-testid=act-web]')
+      await page.eval("window.__avrStores.useProject.getState().openPanel('web')")
       await page.waitExists('.wd')
       if (first) {
         await shot(w, theme, 'web-off')
@@ -86,7 +86,7 @@ try {
       await shot(w, theme, 'web-stale')
       await tryDo(page.click('[data-testid=wd-link-update]'))
       // ESPUI: плашка и конфликт
-      await page.click('[data-testid=act-ui]')
+      await page.eval("window.__avrStores.useProject.getState().openPanel('ui')")
       await page.waitExists('[data-testid=uib]')
       await tryDo(page.click('[data-testid=uib-pal][data-type=label]'))
       await shot(w, theme, 'espui-link')

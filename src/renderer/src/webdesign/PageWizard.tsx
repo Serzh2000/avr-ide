@@ -5,9 +5,9 @@ import type { ReactNode } from 'react'
 import './wizard.css'
 import {
   WIZ_ACCENTS, WIZ_KINDS, WIZ_STARTERS, buildFromWizard, buildPreviewHtml, defaultWizardSpec, newWizItem, pinChoices,
-  suggestVarName, wizardProblems, pinIsSafe, checkPin, suggestPin
+  suggestVarName, wizardProblems, starterItems, WIZ_TARGETS, pinIsSafe, checkPin, suggestPin
 } from './core/index'
-import type { Platform, WizAccent, WizItem, WizKind, WizardSpec } from './core/index'
+import type { Platform, WizAccent, WizItem, WizKind, WizTarget, WizardSpec } from './core/index'
 import type { SketchInfo } from '../uibuilder/sketch/parse'
 import { Button, Dialog } from '../shell/kit'
 
@@ -24,24 +24,40 @@ const KIND_ORDER: WizKind[] = ['switch', 'button', 'slider', 'sensor', 'indicato
 const KIND_ICON: Record<WizKind, string> = { switch: '⏻', button: '●', slider: '⇆', sensor: '°', indicator: '◉', gauge: '◔', chart: '∿' }
 
 export interface PageWizardProps {
-  platform: Platform
   /** Ответы прошлого раза (project.wizard) или null — новая страница. */
   initial: WizardSpec | null
+  /** С какой страницы начинать, если в ответах она не выбрана. */
+  defaultTarget: WizTarget
+  /** Какие страницы доступны для платы (ESPUI — только ESP32 / ESP8266). */
+  targets: Record<WizTarget, boolean>
+  platformFor: (t: WizTarget) => Platform
   /** Страница уже есть, но собрана не мастером: при «Готово» она заменится. */
-  replacesManual: boolean
+  replacesManualFor: (t: WizTarget) => boolean
+  /** Скетч уже подключён к такой странице. */
+  connectedFor: (t: WizTarget) => boolean
+  /** Плата не поддерживает такую страницу. */
+  noBoardFor: (t: WizTarget) => boolean
   sketch: SketchInfo | null
-  /** Скетч уже подключён к странице. */
-  connected: boolean
-  /** Плата не поддерживает веб-страницу (не ESP32 / ESP8266 / Pico W). */
-  noBoard: boolean
   onClose: () => void
-  /** Применить: проект собран; дальше — подключение к скетчу. */
+  /** Применить: дальше — подключение к скетчу. */
   onFinish: (spec: WizardSpec) => void
+  /** Своё превью (ESPUI); null — превью веб-страницы. */
+  renderPreview?: (spec: WizardSpec) => ReactNode
 }
 
 export default function PageWizard(props: PageWizardProps): ReactNode {
-  const { platform, initial, sketch, onClose, onFinish } = props
-  const [spec, setSpec] = useState<WizardSpec>(() => initial ?? defaultWizardSpec(platform))
+  const { initial, sketch, onClose, onFinish } = props
+  const [spec, setSpec] = useState<WizardSpec>(() => {
+    const t = initial?.target ?? props.defaultTarget
+    return { ...(initial ?? defaultWizardSpec(props.platformFor(t))), target: t }
+  })
+  const target: WizTarget = spec.target ?? props.defaultTarget
+  const platform = props.platformFor(target)
+  const espui = target === 'espui'
+  const connected = props.connectedFor(target)
+  const noBoard = props.noBoardFor(target)
+  const preview = (sp: WizardSpec): ReactNode => props.renderPreview?.(sp) ?? <PreviewFrame spec={sp} platform={platform} />
+  const both = props.targets.espui && props.targets.web
   const [step, setStep] = useState<Step>(initial?.items.length ? 'done' : 'start')
   const [seen, setSeen] = useState<Set<Step>>(() => new Set(initial?.items.length ? STEPS.map((s) => s.id) : ['start']))
   const problems = useMemo(() => wizardProblems(spec), [spec])
@@ -55,12 +71,25 @@ export default function PageWizard(props: PageWizardProps): ReactNode {
   const body: Record<Step, () => ReactNode> = {
     start: () => (
       <>
+        {both && (
+          <>
+            <h3 className="pw-q">Какая будет страница?</h3>
+            <div className="pw-cards two">
+              {(['espui', 'web'] as const).map((t) => (
+                <button key={t} type="button" className={'pw-card' + (target === t ? ' on' : '')} data-testid={'wz-target-' + t} aria-pressed={target === t}
+                  onClick={() => patch((s) => { s.target = t })}>
+                  <b>{WIZ_TARGETS[t].title}</b><span>{WIZ_TARGETS[t].hint}</span><span className="pw-dim">Платы: {WIZ_TARGETS[t].boards}</span>
+                </button>
+              ))}
+            </div>
+          </>
+        )}
         <h3 className="pw-q">Как назовём страницу?</h3>
         <input className="pw-input pw-title" value={spec.title} maxLength={80} placeholder="Например: Умная теплица" onChange={(e) => patch((s) => { s.title = e.target.value })} data-testid="wz-title" autoFocus />
-        <details className="pw-more">
+        {!espui && <details className="pw-more">
           <summary>Добавить подзаголовок</summary>
           <input className="pw-input" value={spec.subtitle} maxLength={160} placeholder="Например: 8 «Б», проект по физике" onChange={(e) => patch((s) => { s.subtitle = e.target.value })} />
-        </details>
+        </details>}
         <h3 className="pw-q">С чего начнём?</h3>
         <p className="pw-hint">Выберите готовую идею — элементы можно будет поменять на следующем шаге.</p>
         <div className="pw-cards">
@@ -68,8 +97,7 @@ export default function PageWizard(props: PageWizardProps): ReactNode {
             <button key={st.id} type="button" className="pw-card" data-testid={'wz-starter-' + st.id} onClick={() => {
               if (spec.items.length && !window.confirm('Заменить уже выбранные элементы?')) return
               patch((s) => {
-                s.items = []
-                st.kinds.forEach((k, i) => s.items.push(newWizItem(platform, k, s.items, st.labels?.[i])))
+                s.items = starterItems(platform, st)
                 if (!s.title.trim() || s.title === 'Моё устройство' || WIZ_STARTERS.some((x) => x.title2 === s.title)) s.title = st.title2
               })
               go('items')
@@ -166,11 +194,11 @@ export default function PageWizard(props: PageWizardProps): ReactNode {
         </div>
         <h3 className="pw-q">Тема</h3>
         <div className="seg pw-seg">
-          {([['auto', 'Как на телефоне'], ['light', 'Светлая'], ['dark', 'Тёмная']] as const).map(([v, t]) => (
-            <button key={v} type="button" className={spec.theme === v ? 'on' : ''} onClick={() => patch((s) => { s.theme = v })}>{t}</button>
+          {([['auto', 'Как на телефоне'], ['light', 'Светлая'], ['dark', 'Тёмная']] as const).filter(([v]) => !espui || v !== 'auto').map(([v, t]) => (
+            <button key={v} type="button" className={spec.theme === v || (espui && v === 'light' && spec.theme === 'auto') ? 'on' : ''} onClick={() => patch((s) => { s.theme = v })}>{t}</button>
           ))}
         </div>
-        <PreviewFrame spec={spec} platform={platform} />
+        {preview(spec)}
       </>
     ),
     done: () => {
@@ -183,16 +211,16 @@ export default function PageWizard(props: PageWizardProps): ReactNode {
               {all.map((p, i) => <li key={i}><button type="button" className="link-btn" onClick={() => go(p.step)}>{STEPS.find((s) => s.id === p.step)?.title}</button>: {p.text}</li>)}
             </ul>
           )}
-          <PreviewFrame spec={spec} platform={platform} />
+          {preview(spec)}
           <ol className="pw-next">
-            <li>Нажмите «{props.connected ? 'Сохранить страницу' : 'Подключить к скетчу'}» — IDE сама допишет нужные строки в скетч.</li>
+            <li>Нажмите «{connected ? 'Сохранить страницу' : 'Подключить к скетчу'}» — IDE сама допишет нужные строки в скетч.</li>
             <li>Нажмите «Загрузить» вверху, чтобы прошить плату.</li>
             <li>{spec.wifi.mode === 'ap'
               ? <>Подключите телефон к сети <b>{spec.wifi.apSsid || '…'}</b> и откройте <b>192.168.4.1</b>.</>
               : <>Откройте «Монитор порта»: там будет адрес страницы, его нужно ввести в браузере телефона.</>}</li>
           </ol>
-          {props.replacesManual && <p className="pw-warn">Страница, которую вы правили в расширенном режиме, будет заменена собранной мастером.</p>}
-          {props.noBoard && <p className="pw-warn">Выберите вверху плату с Wi‑Fi: ESP32, ESP8266 или Raspberry Pi Pico W — иначе страницу не к чему подключить.</p>}
+          {props.replacesManualFor(target) && <p className="pw-warn">Страница, которую вы правили в расширенном режиме, будет заменена собранной мастером.</p>}
+          {noBoard && <p className="pw-warn">Выберите вверху плату с Wi‑Fi: {espui ? 'ESP32 или ESP8266' : 'ESP32, ESP8266 или Raspberry Pi Pico W'} — иначе страницу не к чему подключить.</p>}
         </>
       )
     }
@@ -204,7 +232,7 @@ export default function PageWizard(props: PageWizardProps): ReactNode {
       <Dialog className="pw" testid="wz" title="Страница для устройства" icon="web" onClose={onClose}
         footerStart={idx > 0 ? <Button onClick={() => go(STEPS[idx - 1].id)} data-testid="wz-back">Назад</Button> : null}
         footer={last
-          ? <Button variant="primary" disabled={problems.length > 0 || props.noBoard} data-testid="wz-finish" onClick={() => onFinish(spec)}>{props.connected ? 'Сохранить страницу' : 'Подключить к скетчу'}</Button>
+          ? <Button variant="primary" disabled={problems.length > 0 || noBoard} data-testid="wz-finish" onClick={() => onFinish(spec)}>{connected ? 'Сохранить страницу' : 'Подключить к скетчу'}</Button>
           : <Button variant="primary" data-testid="wz-next" disabled={step === 'items' && spec.items.length === 0} onClick={() => go(STEPS[idx + 1].id)}>Далее</Button>}>
         <div className="pw-body">
           <nav className="pw-steps" aria-label="Шаги мастера">

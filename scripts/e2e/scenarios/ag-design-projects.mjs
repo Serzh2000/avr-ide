@@ -6,11 +6,11 @@ const sketch = 'void setup() {}\nvoid loop() {}\n'
 const config = 'default_fqbn: esp32:esp32:esp32\n'
 
 const openWeb = async (page) => {
-  await page.click('[data-testid=act-web]')
+  await page.eval("window.__avrStores.useProject.getState().openPanel('web')")
   await page.waitExists('[data-testid=wd-view]')
 }
 const openEspUi = async (page) => {
-  await page.click('[data-testid=act-ui]')
+  await page.eval("window.__avrStores.useProject.getState().openPanel('ui')")
   await page.waitExists('[data-testid=uib-view]')
 }
 const closeProject = async (page) => {

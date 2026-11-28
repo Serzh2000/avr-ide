@@ -59,7 +59,8 @@ export default {
       await page.eval(`window.__avrStores.useUi.getState().setSettings({ theme: '${theme}' })`)
       await sleep(900)
       for (const id of ['files', 'search', 'examples', 'boards', 'libs', 'ref', 'ui', 'web', 'settings']) {
-        await page.click(`[data-testid=act-${id}]`)
+        if (id === 'ui' || id === 'web') await page.eval(`window.__avrStores.useProject.getState().openPanel('${id}')`)
+        else await page.click(`[data-testid=act-${id}]`)
         await sleep(700)
         await audit(`${theme}/${id}`)
       }

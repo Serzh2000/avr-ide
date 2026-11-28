@@ -14,7 +14,7 @@ export default {
   async run({ page, sketchbook, log }) {
     const dir = join(sketchbook, 'Pc1')
     await openRecent({ page }, 'Pc1')
-    await page.click('[data-testid=act-web]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('web')")
     await page.waitExists('.wd-pal-item')
     await page.click({ sel: '.wd-pal-item', text: 'Датчик' })
     await page.click({ sel: '.wd-ins-tabs [role=tab]', text: 'Связь' })

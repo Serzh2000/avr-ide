@@ -16,7 +16,7 @@ export default {
   async run({ page, sketchbook }) {
     for (const [name] of choices.slice(0, 2)) {
       await openRecent({ page }, name)
-      await page.click('[data-testid=act-ui]')
+      await page.eval("window.__avrStores.useProject.getState().openPanel('ui')")
       await page.click({ sel: '[data-testid=not-esp-stub] button', text: 'Открыть веб-дизайнер' })
       await page.waitExists('[data-testid=wd-insert]')
       assertIncludes(await page.text('[data-testid=wd-context]'), 'Pico W / Pico 2 W', 'видна поддерживаемая платформа')
@@ -43,7 +43,7 @@ export default {
     }
 
     await openRecent({ page }, 'WiredPico')
-    await page.click('[data-testid=act-web]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('web')")
     await page.waitExists('[data-testid=wd-publish]')
     assert(!(await page.exists('[data-testid=wd-insert]')), 'Pico без Wi-Fi не предлагает подключение')
     await page.click('[data-testid=wd-publish]')

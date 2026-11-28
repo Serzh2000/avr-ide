@@ -7,6 +7,7 @@ import ActivityBar from './shell/ActivityBar'
 import FlashWizard from './pro/FlashWizard'
 import { installHotkeys } from './shell/commands'
 import EditorArea from './shell/EditorArea'
+import PageWizardHost from './shell/PageWizardHost'
 import ExamplesPanel from './shell/ExamplesPanel'
 import FilesPanel from './shell/FilesPanel'
 import SearchPanel from './shell/SearchPanel'
@@ -142,6 +143,7 @@ export default function App(): ReactNode {
       <StatusBar />
       <Palette />
       <ProjectWizard />
+      <PageWizardHost />
       <CircuitPythonDialog />
       <FlashWizard />
       <ProBuildDialogs />

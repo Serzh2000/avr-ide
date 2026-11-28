@@ -6,10 +6,11 @@ import type { IconName } from './icons'
 import { useProject } from './project'
 import type { TabKind } from './project'
 import { useUi } from './ui'
+import { openPageSmart } from './pageWizard'
 import type { SideView } from './ui'
 import { dependencyKey, useProjectDependencies } from '../libs/projectDependencies'
 
-interface Item { id: string; icon: IconName; label: string; title: string; side?: SideView; tab?: Exclude<TabKind, 'file'> }
+interface Item { id: string; icon: IconName; label: string; title: string; side?: SideView; tab?: Exclude<TabKind, 'file'>; tabs?: Array<Exclude<TabKind, 'file'>>; run?: () => void }
 interface Group { id: string; title: string; items: Item[] }
 
 // Три группы по смыслу: работа с кодом проекта, платы и справочные материалы, визуальные конструкторы.
@@ -25,8 +26,8 @@ const GROUPS: Group[] = [
     { id: 'ref', icon: 'book', label: 'Справочник', title: 'Справочник по функциям, платам и распиновке (F1)', tab: 'ref' }
   ] },
   { id: 'tools', title: 'Конструкторы', items: [
-    { id: 'ui', icon: 'layout', label: 'ESPUI', title: 'ESPUI: собрать пульт управления для ESP', tab: 'ui' },
-    { id: 'web', icon: 'web', label: 'Веб-дизайн', title: 'Веб-дизайнер: редактировать и экспортировать HTML и CSS', tab: 'web' }
+    // Один вход для пульта ESPUI и своей страницы HTML/CSS: что именно собирать, спрашивает мастер
+    { id: 'page', icon: 'web', label: 'Страница', title: 'Веб-страница для телефона: управлять платой по Wi‑Fi. Мастер проведёт по шагам', tabs: ['ui', 'web'], run: openPageSmart }
   ] }
 ]
 const BOTTOM: Item[] = [{ id: 'settings', icon: 'gear', label: 'Настройки', title: 'Настройки (Ctrl+,)', tab: 'settings' }]
@@ -46,11 +47,12 @@ export default function ActivityBar(): ReactNode {
     !pending && (!!error || !!(plan && (plan.install.length || plan.choose.length || plan.unknown.length || plan.conflicts.length || plan.needsIndex))))
 
   const btn = (it: Item): ReactNode => {
-    const active = it.side ? sideVisible && sideView === it.side && activeId !== 'settings' : activeId === it.tab
-    const open = it.tab ? tabs.some((t) => t.id === it.tab) : false
+    const own = it.tabs ?? (it.tab ? [it.tab] : [])
+    const active = it.side ? sideVisible && sideView === it.side && activeId !== 'settings' : own.some((t) => t === activeId)
+    const open = own.some((k) => tabs.some((t) => t.id === k))
     return (
       <button key={it.id} data-testid={'act-' + it.id} className={'act-btn' + (active ? ' active' : '') + (open && !active ? ' open' : '')} title={it.title} aria-label={it.label + (open && !active ? ' (открыто во вкладке)' : '')} aria-pressed={active}
-        onClick={() => (it.side ? showSide(it.side) : openPanel(it.tab!))}>
+        onClick={() => (it.run ? it.run() : it.side ? showSide(it.side) : openPanel(it.tab!))}>
         <Icon name={it.icon} size={22} />
         <span className="act-label">{it.label}</span>
         {it.id === 'boards' && needCores && <span className="act-badge" title="Нужно установить поддержку плат" />}

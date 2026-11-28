@@ -144,6 +144,8 @@ interface State {
   patchThemeColor: (color: string, value: string) => void
   addPageTemplate: (templateId: string, sketch?: SketchInfo | null) => void
   newFromTemplate: (templateId: string, sketch?: SketchInfo | null) => void
+  /** Заменить проект целиком (мастер «Страница для устройства»). */
+  replaceProject: (p: UiProject) => void
 
   patchWifi: (patch: Partial<WifiSettings>) => void
   patchSettings: (patch: Partial<UiSettings>) => void
@@ -512,6 +514,11 @@ export const useUiBuilder = create<State>((set, get) => {
       pruneExternals(p)
       commit(p)
       set({ activeTab: p.tabs[0].id, selected: null, importNotes: [] })
+    },
+
+    replaceProject: (p) => {
+      commit(structuredClone(p))
+      set({ activeTab: p.tabs[0].id, selected: null, importNotes: [], mode: 'edit' })
     },
 
     patchWifi: (patch) => mutate((p) => void Object.assign(p.wifi, patch), `wifi:${Object.keys(patch).join(',')}`),

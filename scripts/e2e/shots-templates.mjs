@@ -18,7 +18,7 @@ const { page, cdp } = app
 try {
   await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 900, deviceScaleFactor: 1, mobile: false })
   await openRecent({ page }, 'T1')
-  await page.click('[data-testid=act-web]')
+  await page.eval("window.__avrStores.useProject.getState().openPanel('web')")
   await page.waitExists('.wd-frame')
   const list = only.length ? only : ['relays', 'weather', 'smarthome', 'rgb', 'greenhouse', 'thermostat', 'security', 'debug', 'sensor_node']
   for (const id of list) {

@@ -12,7 +12,7 @@ export default {
   projects: ['Ui1'],
   async run({ page, sketchbook }) {
     await openRecent({ page }, 'Ui1')
-    await page.click('[data-testid=act-ui]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('ui')")
     await page.waitExists('[data-testid=uib]')
     const pal = (t) => `[data-testid=uib-pal][data-type=${t}]`
     await page.click(pal('label'))
@@ -55,7 +55,7 @@ export default {
     assert(readText(join(sketchbook, 'Ui1', 'ui.json')).includes('"temperature"'), 'ui.json сохранён')
 
     // Режим «Тест»
-    await page.click('[data-testid=act-ui]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('ui')")
     await page.waitExists('[data-testid=uib]')
     await page.waitFor(`!!document.querySelector('.view:not([hidden]) [data-testid=uib-mode-test]')`)
     await page.eval(`document.querySelector('.view:not([hidden]) [data-testid=uib-mode-test]').focus()`)

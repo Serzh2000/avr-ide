@@ -61,7 +61,7 @@ if (!only || only === 'г') {
     await page.click({ sel: '[data-testid=start-recent]', text: 'Ui1' })
     await page.waitFor(`!!document.querySelector('.monaco-editor .view-lines')`, { timeout: 30000 })
     reset()
-    await page.click('[data-testid=act-ui]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('ui')")
     await page.waitExists('[data-testid=uib]')
     await shot('g1-espui-welcome')
     const pal = (t) => `[data-testid=uib-pal][data-type=${t}]`
@@ -92,7 +92,7 @@ if (!only || only === 'д') {
     await page.click({ sel: '[data-testid=start-recent]', text: 'Web1' })
     await page.waitFor(`!!document.querySelector('.monaco-editor .view-lines')`, { timeout: 30000 })
     reset()
-    await page.click('[data-testid=act-web]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('web')")
     await page.waitExists('.wd-pal-item')
     await shot('d1-web-start')
     await page.click({ sel: '.wd-pal-item', text: 'Кнопка' })

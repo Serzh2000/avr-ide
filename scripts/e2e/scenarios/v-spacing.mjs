@@ -35,7 +35,8 @@ export default {
         await sleep(400)
         // Боковые панели и вкладки
         for (const id of ['files', 'search', 'examples', 'boards', 'libs', 'ref', 'ui', 'web', 'settings']) {
-          await page.click(`[data-testid=act-${id}]`)
+          if (id === 'ui' || id === 'web') await page.eval(`window.__avrStores.useProject.getState().openPanel('${id}')`)
+        else await page.click(`[data-testid=act-${id}]`)
           await audit('панель ' + id, theme, width)
         }
         // Панель «Платы» с карточкой установки: идёт / ошибка / готово

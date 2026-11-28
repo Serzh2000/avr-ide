@@ -23,7 +23,7 @@ export default {
     const grew = (before, after, want, msg) => assert((after - before) * Math.sign(want) >= Math.abs(want) * 0.6, `${msg} (было ${before}, стало ${after}, просили ${want > 0 ? '+' : ''}${want})`)
 
     // ---------- конструктор ESPUI ----------
-    await page.click('[data-testid=act-ui]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('ui')")
     await page.waitExists('[data-testid=uib]')
     await page.waitExists('[data-testid=uib-split-l]')
     await resetPrefs()
@@ -83,7 +83,7 @@ export default {
     assertEq(after2[after2.length - 1], after[0], 'узел, брошенный на вкладку, ушёл в конец')
 
     // ---------- веб-дизайнер ----------
-    await page.click('[data-testid=act-web]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('web')")
     await page.waitExists('.wd')
     await page.waitExists('.wd-split-l .splitter')
     await page.eval(`localStorage.removeItem('avride.webdesign.layout.v1')`)

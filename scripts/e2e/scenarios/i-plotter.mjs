@@ -11,7 +11,7 @@ export default {
 
     // после загрузки проекта обработчики горячих клавиш и панель могут быть ещё не готовы (нагрузка на машину) — повторяем сочетание, пока монитор не откроется
     const monitorOpen = `document.querySelector('[data-tab=monitor]')?.getAttribute('aria-selected') === 'true'`
-    await page.waitFor(`!!document.querySelector('[data-testid=act-ui]')`, { what: 'проект открыт' })
+    await page.waitFor(`!!document.querySelector('[data-testid=act-page]')`, { what: 'проект открыт' })
     const tm = Date.now()
     while (!(await page.eval(monitorOpen))) {
       if (Date.now() - tm > 30000) throw new Error('таймаут 30000 мс: открыт монитор порта')

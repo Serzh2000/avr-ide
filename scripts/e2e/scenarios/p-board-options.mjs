@@ -110,7 +110,7 @@ export default {
     await page.key('Escape')
 
     // Конструкторы для STM32 — понятная заглушка
-    await page.click('[data-testid=act-ui]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('ui')")
     await page.waitExists('[data-testid=not-esp-stub]', { what: 'заглушка ESPUI для STM32' })
     assertIncludes(await page.text('[data-testid=not-esp-stub]'), 'работает на ESP', 'текст заглушки')
     assertEq(await page.count('[data-testid=uib]'), 0, 'конструктор ESPUI не показан')

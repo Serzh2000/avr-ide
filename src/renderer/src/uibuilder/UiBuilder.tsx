@@ -20,6 +20,7 @@ import { PageLinkChip } from '../shell/PageLinkChip'
 import { savePageJson, usePageLink } from '../shell/pageLink'
 import { PAGE_SPECS } from './sketch/integrate'
 import { serializeUiPage } from '../shell/pageGen'
+import { usePageWizard } from '../shell/pageWizard'
 
 /** Визуальный конструктор веб-интерфейса ESPUI (ESP8266 / ESP32). Переменные и пины подхватываются из скетча (host.sketchCode). */
 export default function UiBuilder({ host }: { host?: UiBuilderHost } = {}): ReactNode {
@@ -163,6 +164,7 @@ export default function UiBuilder({ host }: { host?: UiBuilderHost } = {}): Reac
             onChange={(e) => st().setView(e.target.value as BuilderView)}>
             {BUILDER_VIEWS.map(({ id, title }) => <option key={id} value={id}>{title}</option>)}
           </Select>
+          <button className="uib-btn accent" data-testid="uib-wizard" onClick={() => usePageWizard.getState().openWizard('ui')} title="Собрать страницу по шагам: элементы, подключение, Wi‑Fi и оформление">Мастер</button>
           <div className="uib-undo" role="group" aria-label="История">
             <button className="uib-icon-btn" onClick={() => st().undo()} disabled={!canUndo} title="Отменить (Ctrl+Z)" aria-label="Отменить">
               <Icon name="undo" size={16} />

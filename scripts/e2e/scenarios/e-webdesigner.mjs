@@ -8,7 +8,7 @@ export default {
   projects: ['Web1'],
   async run({ page }) {
     await openRecent({ page }, 'Web1')
-    await page.click('[data-testid=act-web]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('web')")
     await page.waitExists('.wd')
     await page.waitExists('.wd-pal-item')
     await page.click({ sel: '.wd-ltab', text: 'Структура' })

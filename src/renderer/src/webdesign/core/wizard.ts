@@ -32,6 +32,14 @@ export interface WizardSpec {
   wifi: { mode: 'ap' | 'sta'; ssid: string; password: string; apSsid: string; apPassword: string }
   theme: 'auto' | 'light' | 'dark'
   accent: WizAccent
+  /** Какую страницу собирает мастер: пульт ESPUI или своя страница HTML/CSS (веб-конструктор). */
+  target?: WizTarget
+}
+
+export type WizTarget = 'espui' | 'web'
+export const WIZ_TARGETS: Record<WizTarget, { title: string; hint: string; boards: string }> = {
+  espui: { title: 'Пульт управления', hint: 'Готовые карточки с кнопками и ползунками. Проще и быстрее всего.', boards: 'ESP32 и ESP8266' },
+  web: { title: 'Своя страница', hint: 'Сайт с заголовком и своим оформлением. Можно потом доделать в HTML и CSS.', boards: 'ESP32, ESP8266 и Pico W' }
 }
 
 /** Что умеет каждый элемент — понятными словами для мастера. */
@@ -64,10 +72,20 @@ export const WIZ_ACCENTS: Record<WizAccent, { title: string; light: string; dark
 }
 
 /** Готовые наборы для первого шага: школьнику не нужно собирать страницу с нуля. */
-export const WIZ_STARTERS: Array<{ id: string; title: string; hint: string; kinds: WizKind[]; labels?: string[]; title2: string }> = [
+export interface WizStarter {
+  id: string
+  title: string
+  hint: string
+  kinds: WizKind[]
+  labels?: string[]
+  /** Свой диапазон и единицы для элемента (влажность — 0…100 %). */
+  ranges?: Array<{ min: number; max: number; unit: string } | null>
+  title2: string
+}
+export const WIZ_STARTERS: WizStarter[] = [
   { id: 'light', title: 'Свет и розетки', hint: 'Два переключателя', kinds: ['switch', 'switch'], labels: ['Свет', 'Розетка'], title2: 'Умный свет' },
   { id: 'servo', title: 'Мотор или сервопривод', hint: 'Ползунок угла и кнопка', kinds: ['slider', 'button'], labels: ['Угол', 'Старт'], title2: 'Управление мотором' },
-  { id: 'meteo', title: 'Метеостанция', hint: 'Два датчика и график', kinds: ['sensor', 'sensor', 'chart'], labels: ['Температура', 'Влажность', 'Температура за минуту'], title2: 'Моя метеостанция' },
+  { id: 'meteo', title: 'Метеостанция', hint: 'Два датчика и график', kinds: ['sensor', 'sensor', 'chart'], labels: ['Температура', 'Влажность', 'Температура за минуту'], ranges: [null, { min: 0, max: 100, unit: '%' }, null], title2: 'Моя метеостанция' },
   { id: 'alarm', title: 'Сигнализация', hint: 'Индикатор и кнопка', kinds: ['indicator', 'button'], labels: ['Движение', 'Сирена'], title2: 'Охрана' },
   { id: 'empty', title: 'Свой вариант', hint: 'Добавлю элементы сам', kinds: [], title2: 'Моё устройство' }
 ]
@@ -125,6 +143,18 @@ export function newWizItem(platform: Platform, kind: WizKind, items: WizItem[], 
   const it: WizItem = { id, kind, label: name, link }
   if (k.range) Object.assign(it, k.range)
   return it
+}
+
+/** Элементы готового набора: свободные пины и переменные, свои диапазоны. */
+export function starterItems(platform: Platform, st: WizStarter): WizItem[] {
+  const items: WizItem[] = []
+  st.kinds.forEach((k, i) => {
+    const it = newWizItem(platform, k, items, st.labels?.[i])
+    const r = st.ranges?.[i]
+    if (r) Object.assign(it, r)
+    items.push(it)
+  })
+  return items
 }
 
 export function defaultWizardSpec(platform: Platform): WizardSpec {
@@ -242,7 +272,7 @@ export function parseWizardSpec(raw: unknown, platform: Platform): WizardSpec | 
     if (!link) continue
     items.push({ id: s(it.id, kind, 40) || kind, kind, label: s(it.label, WIZ_KINDS[kind].defaultLabel, 60), link, min: n(it.min), max: n(it.max), unit: typeof it.unit === 'string' ? it.unit.slice(0, 12) : undefined })
   }
-  return {
+  const out: WizardSpec = {
     version: 1,
     title: s(r.title, d.title, 80),
     subtitle: s(r.subtitle, '', 160),
@@ -255,6 +285,8 @@ export function parseWizardSpec(raw: unknown, platform: Platform): WizardSpec | 
     theme: r.theme === 'light' || r.theme === 'dark' ? r.theme : 'auto',
     accent: ACCENTS.find((a) => a === r.accent) ?? 'indigo'
   }
+  if (r.target === 'espui' || r.target === 'web') out.target = r.target
+  return out
 }
 
 /** Что не так с ответами (показывается на шаге и блокирует «Готово»). */

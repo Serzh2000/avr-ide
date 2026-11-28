@@ -49,7 +49,8 @@ export default {
         await openRecent({ page }, 'Aud1')
         await audit('редактор + проводник', theme, width)
         for (const [id, label] of [['search', 'поиск'], ['examples', 'примеры'], ['boards', 'платы и библиотеки']]) {
-          await page.click(`[data-testid=act-${id}]`)
+          if (id === 'ui' || id === 'web') await page.eval(`window.__avrStores.useProject.getState().openPanel('${id}')`)
+        else await page.click(`[data-testid=act-${id}]`)
           await sleep(500)
           await audit('панель: ' + label, theme, width)
         }
@@ -68,7 +69,8 @@ export default {
         await page.key('Escape')
         await page.waitGone('.pal')
         for (const [id, wait, label] of [['ref', '.ref-search', 'справочник'], ['ui', '[data-testid=uib]', 'конструктор ESPUI'], ['web', '.wd-pal-item, [data-testid=wd-strip-blocks]', 'веб-дизайнер'], ['settings', null, 'настройки']]) {
-          await page.click(`[data-testid=act-${id}]`)
+          if (id === 'ui' || id === 'web') await page.eval(`window.__avrStores.useProject.getState().openPanel('${id}')`)
+        else await page.click(`[data-testid=act-${id}]`)
           if (wait) await page.waitExists(wait)
           await sleep(900)
           await audit(label, theme, width)

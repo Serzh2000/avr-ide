@@ -157,6 +157,17 @@ function sketchesFor(platform: Plat, fqbn: string): Sketch[] {
     if (t.id !== 'empty') espui(`espui_${t.id}`, ui.createProjectFromTemplate(t.id, platform))
   }
   espui('espui_rich', richProject(platform))
+  // мастер «Страница для устройства» в варианте ESPUI: каждый готовый набор и все виды элементов
+  for (const st of wd.WIZ_STARTERS.filter((x) => x.kinds.length)) {
+    const spec = wd.defaultWizardSpec(platform)
+    spec.items = wd.starterItems(platform, st)
+    espui(`espui_wizard_${st.id}`, ui.buildUiFromWizard(spec, platform))
+  }
+  {
+    const spec = wd.defaultWizardSpec(platform)
+    for (const k of Object.keys(wd.WIZ_KINDS) as Array<keyof typeof wd.WIZ_KINDS>) spec.items.push(wd.newWizItem(platform, k, spec.items))
+    espui('espui_wizard_all', ui.buildUiFromWizard(spec, platform))
+  }
   // Сценарии «привязка к переменным и пинам скетча»: переменные НЕ объявляются в ui_generated.h,
   // скетч правится так же, как при нажатии «Вставить в скетч» (planIntegration).
   const sketchScenario = (name: string, sketch: string, build: (p: ReturnType<typeof ui.createDefaultProject>) => void, stubFns: string[] = []) => {
@@ -261,7 +272,7 @@ void loop() {}
   for (const st of wd.WIZ_STARTERS.filter((x) => x.kinds.length)) {
     const spec = wd.defaultWizardSpec(platform)
     spec.title = st.title2
-    st.kinds.forEach((k, i) => spec.items.push(wd.newWizItem(platform, k, spec.items, st.labels?.[i])))
+    spec.items = wd.starterItems(platform, st)
     const p = wd.buildFromWizard(spec, platform)
     p.device.ledcApi = ledcApi
     const c = wd.generateCpp(p)

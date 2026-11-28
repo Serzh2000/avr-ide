@@ -14,7 +14,7 @@ export default {
   async run({ page, sketchbook, log }) {
     const dir = join(sketchbook, 'Link1')
     await openRecent({ page }, 'Link1')
-    await page.click('[data-testid=act-web]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('web')")
     await page.waitExists('.wd')
     await page.waitExists('.wd-pal-item')
 
@@ -63,7 +63,7 @@ export default {
     assert(ino.indexOf('bool relay') < ino.indexOf('#include "web_generated.h"'), 'include стоит ниже объявлений переменных')
 
     // Повторная вставка идемпотентна: «Что будет сделано» — всё уже на месте
-    await page.click('[data-testid=act-web]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('web')")
     await page.waitExists('.wd')
     await page.waitFor(`document.querySelector('[data-testid=wd-link]')?.getAttribute('data-state') === 'ok'`, { what: 'плашка «Подключено, код актуален»' })
     await page.click('[data-testid=wd-insert]')
@@ -97,7 +97,7 @@ export default {
     await page.key('a', { ctrl: true })
     await page.insertText(readText(join(dir, 'Link1.ino')).replace(/float temperature = 21.5;/, 'float temp2 = 21.5;'))
     await page.key('s', { ctrl: true })
-    await page.click('[data-testid=act-web]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('web')")
     await selectOption(page, '[data-testid=wd-view]', 'issues')
     await page.waitFor(`/удалили или переименовали/.test(document.querySelector('[data-testid=wd-workspace]')?.innerText ?? '')`, { what: 'у блока предупреждение о пропавшей переменной' })
     const before = readText(join(dir, 'web_generated.h'))
@@ -109,7 +109,7 @@ export default {
     await page.waitFor(`!document.querySelector('.hbtn.stop')`, { timeout: 30000, what: 'сборка остановлена' })
 
     // Конфликт: подключаем ESPUI к тому же скетчу — предупреждение, замена по выбору
-    await page.click('[data-testid=act-ui]')
+    await page.eval("window.__avrStores.useProject.getState().openPanel('ui')")
     await page.waitExists('[data-testid=uib]')
     await page.click('[data-testid=uib-pal][data-type=label]')
     await page.click('[data-testid=uib-insert]')

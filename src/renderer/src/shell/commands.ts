@@ -8,6 +8,7 @@ import { requestConnect, syncPagesBeforeBuild, usePageLink } from './pageLink'
 import { isEspPlatform, platformOf } from '../build/boards'
 import { webPlatformFor } from '../webdesign/core/targets'
 import { useUiBuilder } from '../uibuilder/store'
+import { usePageWizard, existingPage } from './pageWizard'
 import type { PageKind } from '../uibuilder/sketch/integrate'
 import { clamp, useUi } from './ui'
 import { runProAction, useProStore } from '../pro/proStore'
@@ -275,6 +276,7 @@ export function getCommands(): Command[] {
     { id: 'view.monitor', category: 'Вид', title: 'Монитор порта', keys: 'Ctrl+Shift+L', run: () => ui().showBottom('monitor') },
     { id: 'view.plotter', category: 'Вид', title: 'Серийный плоттер (график значений из порта)', run: () => ui().showBottom('plotter'), enabled: () => !useProStore.getState().proMode },
     { id: 'view.reference', category: 'Вид', title: 'Справочник', keys: 'F1', run: () => openReference() },
+    { id: 'view.page', category: 'Вид', title: 'Веб-страница: мастер по шагам', run: () => usePageWizard.getState().openWizard(existingPage()) },
     { id: 'view.ui', category: 'Вид', title: 'Конструктор ESPUI', run: () => p().openPanel('ui'), enabled: () => !useProStore.getState().proMode },
     { id: 'view.web', category: 'Вид', title: 'Веб-дизайнер (HTML + CSS)', run: () => p().openPanel('web') },
     { id: 'help.open', category: 'Справка', title: 'Справка: где что находится и горячие клавиши', run: () => ui().setHelp(true) },

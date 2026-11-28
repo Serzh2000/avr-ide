@@ -6,6 +6,7 @@ import { ESPUI_COLORS, UI_JSON_VERSION } from './types'
 import { STYLE_FIELDS } from './css'
 import { THEME_VAR_FIELDS } from './themes'
 import { WIDGETS, isWidgetType } from './widgets'
+import { parseWizardSpec } from '../../webdesign/core/wizard'
 
 export function serializeProject(p: UiProject): string {
   return JSON.stringify({ ...p, version: UI_JSON_VERSION }, null, 2) + '\n'
@@ -160,6 +161,11 @@ export function parseProject(text: string): ParseResult {
     theme: cleanTheme(raw.theme),
     variables,
     tabs: tabs.length ? tabs : d.tabs
+  }
+  if (raw.wizard !== undefined) {
+    const w = parseWizardSpec(raw.wizard, platform)
+    if (w) project.wizard = w
+    else notes.push('Ответы мастера в ui.json повреждены — мастер начнётся заново')
   }
   return migratedFrom !== undefined ? { ok: true, project, migratedFrom, notes } : { ok: true, project, notes }
 }

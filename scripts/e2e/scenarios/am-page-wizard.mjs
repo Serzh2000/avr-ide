@@ -15,11 +15,11 @@ export default {
     const dir = join(sketchbook, 'Wiz1')
     const shot = async (name) => { if (shots) { await sleep(300); await page.shot(join(shots, `wizard-${name}.png`)).catch(() => {}) } }
     await openRecent({ page }, 'Wiz1')
-    await page.eval(`localStorage.setItem('avride.e2e.wizard', '1')`)
-    await page.click('[data-testid=act-web]')
-    // Мастер открывается сам: страница ещё не подключена к скетчу
-    await page.waitExists('[data-testid=wz]', { what: 'мастер открылся сам' })
+    // Одна кнопка «Веб-страница»: страницы ещё нет — открывается мастер, он спрашивает вид страницы
+    await page.click('[data-testid=act-page]')
+    await page.waitExists('[data-testid=wz]', { what: 'мастер открылся по кнопке «Веб-страница»' })
     await page.waitExists('[data-testid=wz-page-start]')
+    await page.click('[data-testid=wz-target-web]')
     await shot('1-start')
 
     // Шаг 1: готовая идея «Мотор или сервопривод» → сразу шаг «Что на странице»
@@ -82,6 +82,11 @@ export default {
     assert((await page.eval('document.querySelector("[data-testid=wz-title]").value')) === 'Робот-рука', 'ответы мастера сохранились')
     await page.key('Escape')
     await page.waitGone('[data-testid=wz]')
+    // Страница есть — кнопка «Веб-страница» открывает её редактор, а не мастер
+    await page.eval("window.__avrStores.useProject.getState().openPanel('ref')")
+    await page.click('[data-testid=act-page]')
+    await page.waitExists('[data-testid=wd-wizard]')
+    assert(!(await page.exists('[data-testid=wz]')), 'мастер не открылся повторно')
     log('мастер: 6 шагов, возврат к шагу, подключение к скетчу, повторное открытие')
   }
 }
