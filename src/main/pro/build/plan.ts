@@ -100,15 +100,16 @@ export function makePlan(inp: PlanInput): FullPlan {
   const rsp = `${outDir}/objects.rsp`
   // Исходники и -I — абсолютные (по ним gcc печатает пути для «Проблем»), всё остальное — относительно корня проекта (рабочая папка сборки):
   // компоновщик Windows не открывает файлы по путям с символами вне системной кодовой страницы, а относительные пути у нас латинские
-  const rspText = jobs.map((j) => `"${j.obj}"`).join('\n') + '\n'
-  const ldArgs = [...flags.arch, '-T', project.linkerScript, `-Wl,-Map=${map},--cref`, ...flags.link, '@' + rsp, '-Wl,--start-group', '-lc', '-lm', '-Wl,--end-group', '-o', elf]
+  const rspText = jobs.map((j) => `"${j.obj.replace(/["\\]/g, '\\$&')}"`).join('\n') + '\n'
+  const script = /^[@-]/.test(project.linkerScript) ? './' + project.linkerScript : project.linkerScript
+  const ldArgs = [...flags.arch, '-T', script, `-Wl,-Map=${map},--cref`, ...flags.link, '@' + rsp, '-Wl,--start-group', '-lc', '-lm', '-Wl,--end-group', '-o', elf]
   const linkTool = exe(cpp ? TOOL.cxx : TOOL.cc)
   const link: LinkJob = { tool: linkTool, args: ldArgs, elf, map, bin: `${outDir}/${name}.bin`, hex: `${outDir}/${name}.hex`, rsp, rspText, sig: sigOf([linkTool, ...ldArgs, rspText]), cpp }
   return {
     root, configuration, jobs, link, flags,
     outDir, sourceFiles: list, compiler: TOOL.cc,
     cflags: [...flags.arch, ...flags.defines, ...includes.map((i) => i.replace(fwd(root), '.')), ...flags.common],
-    ldflags: [...flags.arch, '-T', project.linkerScript, ...flags.link],
+    ldflags: [...flags.arch, '-T', script, ...flags.link],
     linkerScript: project.linkerScript, startupFile: project.startupFile
   }
 }

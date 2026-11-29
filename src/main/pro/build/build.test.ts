@@ -1,6 +1,10 @@
 // Юнит-тесты сборки Pro-режима: ключи gcc, план и планировщик, разбор .d / .map / size / сообщений gcc, генератор скрипта компоновки, экспорт.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { ArmGccBuildProvider } from './provider'
 import { getChip } from '../../../shared/pro/chipdb'
 import { defaultProject, memoryFromChip, presetByChip } from '../project/presets'
 import { scaffoldFiles } from '../project/scaffold'
@@ -331,4 +335,26 @@ test('мастер: проекты из базы чипов собираются
     assert.ok(json.includes.includes('drivers/CMSIS/Include'))
     assert.ok(json.sources.some((s) => s.startsWith('drivers/CMSIS/Device/ST/STM32')))
   }
+})
+test('очистка STM32 отклоняет перенаправленную папку сборки, а готовый ELF требует своей сборки', async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), 'avride-clean-'))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+  const root = join(temp, 'project')
+  const shared = join(temp, 'shared')
+  await mkdir(root)
+  await mkdir(join(shared, 'Debug'), { recursive: true })
+  await symlink(shared, join(root, 'build'), 'junction')
+  const provider = new ArmGccBuildProvider(async () => null)
+  const ctx = { root, project: defaultProject('Blink', presetByChip('STM32F103C8T6')!), configuration: 'Debug' }
+  const foreign = join(shared, 'Debug', 'Blink.elf')
+  await writeFile(foreign, 'чужой файл')
+  await assert.rejects(provider.clean(ctx), /Папка сборки перенаправлена/)
+  assert.equal(await readFile(foreign, 'utf8'), 'чужой файл')
+  await rm(join(root, 'build'))
+  const local = join(root, 'build', 'Debug')
+  await mkdir(local, { recursive: true })
+  await writeFile(join(local, 'Blink.elf'), 'скопированный файл')
+  assert.equal(provider.builtElf(ctx), null)
+  await provider.clean(ctx)
+  await assert.rejects(readFile(join(local, 'Blink.elf')), { code: 'ENOENT' })
 })

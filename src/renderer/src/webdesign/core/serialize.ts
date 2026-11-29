@@ -190,7 +190,10 @@ export function parseProject(text: string): ParseResult {
   if (errs.length) return { ok: false, error: errs[0] }
   if (raw.wizard !== undefined) {
     const wz = parseWizardSpec(raw.wizard, platform)
-    if (wz) p.wizard = wz
+    if (wz) {
+      p.wizard = wz
+      if (typeof raw.wizardRevision === 'string' && /^[a-f0-9]{16}$/.test(raw.wizardRevision)) p.wizardRevision = raw.wizardRevision
+    }
     else notes.push('Ответы мастера повреждены — мастер начнёт заново.')
   }
   return { ok: true, project: p, notes }

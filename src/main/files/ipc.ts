@@ -20,6 +20,7 @@ const HIDDEN = new Set(['.git', 'node_modules', '.DS_Store', 'Thumbs.db'])
 const NAME_HELP = 'Недопустимое имя: нельзя использовать \\ / : * ? " < > | и зарезервированные имена Windows.'
 
 let root: string | null = null
+let rootRevision = 0
 /** Папки, которые пользователь выбрал сам (диалогом) в этой сессии — их можно открывать/использовать как родителя. */
 const picked = new Set<string>()
 const norm = (p: string): string => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p))
@@ -46,6 +47,10 @@ export async function guard<T>(fn: () => Promise<T>): Promise<CliResult<T>> {
 export function needRoot(): string {
   if (!root) throw new UserError('Сначала откройте папку проекта.')
   return root
+}
+
+export function openedProject(): { root: string; revision: number } {
+  return { root: needRoot(), revision: rootRevision }
 }
 
 /** Реальный путь ближайшего существующего предка + остаток (для ещё не созданных файлов). */
@@ -90,6 +95,7 @@ export async function openRoot(dir: string): Promise<ProjectInfo> {
   const s = await stat(abs).catch(() => null)
   if (!s?.isDirectory()) throw new UserError('Папка не найдена.')
   root = abs
+  rootRevision++
   const cfg = await readConfig(abs)
   const manifest = await stat(join(abs, PROJECT_FILE)).catch(() => null)
   addRecent(abs, cfg.fqbn)
@@ -189,6 +195,7 @@ export function registerFilesIpc(): void {
 
   ipcMain.handle('project:close', () => {
     root = null
+    rootRevision++
     return ok(true)
   })
 
@@ -352,13 +359,17 @@ export function registerFilesIpc(): void {
   /** Для конструкторов: записать файл (только имя, без пути, расширение из белого списка) в папку проекта. */
   ipcMain.handle('fs:write-sketch-file', (_e, expectedRoot: unknown, name: unknown, content: unknown, previous: unknown) =>
     guard(async () => {
-      const r = needRoot()
+      const { root: r, revision } = openedProject()
       if (typeof expectedRoot !== 'string' || norm(expectedRoot) !== norm(r)) throw new UserError('Проект сменился. Файл не записан.')
       if (!isSketchFileName(name)) {
         throw new UserError('Недопустимое имя файла (разрешены .h .hpp .c .cpp .ino .json .html .css .js .txt .md, без пути).')
       }
       if (typeof content !== 'string' || content.length > 8 * 1024 * 1024) throw new UserError('Недопустимое содержимое файла.')
       const p = await inside(join(r, name))
+      const checkProject = (): void => {
+        if (rootRevision !== revision) throw new UserError('Проект сменился. Файл не записан.')
+      }
+      checkProject()
       if (previous !== undefined) {
         if (previous !== null && typeof previous !== 'string') throw new UserError('Неизвестная версия файла.')
         const changed = (): UserError => new UserError(`${name} изменился вне конструктора. Версия на диске не затронута. Экспортируйте черновик и откройте проект заново.`)
@@ -379,6 +390,7 @@ export function registerFilesIpc(): void {
             throw error
           })
           if (disk.replace(/^\uFEFF/, '') !== previous) throw changed()
+          checkProject()
           await rename(tmp, p)
         } finally {
           await unlink(tmp).catch(() => {})

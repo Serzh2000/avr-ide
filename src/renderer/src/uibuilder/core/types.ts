@@ -246,6 +246,7 @@ export interface UiProject {
   tabs: UiTab[]
   /** Ответы мастера «Страница для устройства» (если страница собрана мастером). */
   wizard?: import('../../webdesign/core/wizard').WizardSpec
+  wizardRevision?: string
 }
 
 export interface GenerateOptions {

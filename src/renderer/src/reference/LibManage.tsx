@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { CatalogLibrary } from '../../../main/libs/catalog'
-import type { ShadowedLibrary } from '../../../main/libs/shadowing'
+import type { ShadowedLibrariesInfo } from '../../../main/libs/shadowing'
 import type { ProjectLibrary } from '../contracts'
 import { useBuild } from '../build/useBuild'
 import { confirmDialog } from '../shell/dialogs'
@@ -32,22 +32,33 @@ const cmpVersion = new Intl.Collator('en', { numeric: true }).compare
 /** Действия над установленной библиотекой + предупреждение о старых копиях, мешающих сборке. */
 export function LibActions({ lib, location, onChanged, reveal }: { lib: ProjectLibrary; location: 'user' | 'platform'; onChanged: () => void; reveal: (p: string) => void }): ReactNode {
   const busy = useBuild((s) => s.busy)
+  const fqbn = useUi((s) => s.fqbn)
   const [latest, setLatest] = useState<string | null>(null)
-  const [shadow, setShadow] = useState<ShadowedLibrary[]>([])
+  const [status, setStatus] = useState<ShadowedLibrariesInfo | null>(null)
+  const [checkFailed, setCheckFailed] = useState(false)
   useEffect(() => {
     let live = true
     setLatest(null)
+    setStatus(null)
+    setCheckFailed(false)
     void window.api.libs.catalogEntry(lib.name).then((r) => { if (live && r.ok && r.data) setLatest(r.data.version) })
-    void window.api.libs.shadowed().then((r) => { if (live && r.ok) setShadow(r.data) })
+    void window.api.libs.shadowed(fqbn).then((r) => {
+      if (!live) return
+      if (r.ok) setStatus(r.data)
+      else setCheckFailed(true)
+    })
     return () => { live = false }
-  }, [lib.name, lib.version])
+  }, [fqbn, lib.name, lib.version, lib.path])
 
+  const shadow = status?.conflicts ?? []
+  const ambiguous = (name: string): boolean => !!status?.duplicateNames.includes(name.toLowerCase())
   const same = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase()
   const asOld = shadow.find((s) => s.others.some((o) => same(o.dir, lib.path)))
   const asNew = shadow.find((s) => same(s.preferred.dir, lib.path))
-  const canUpdate = location === 'user' && latest && lib.version && cmpVersion(latest, lib.version) > 0
+  const canUpdate = location === 'user' && !ambiguous(lib.name) && latest && lib.version && cmpVersion(latest, lib.version) > 0
 
   const remove = async (name: string, extra?: string): Promise<void> => {
+    if (!status || ambiguous(name)) return
     if (!(await askRemove(name, extra))) return
     if (await runLibOp(window.api.cli.uninstallLib(name), `Удаление ${name}`)) onChanged()
   }
@@ -58,19 +69,21 @@ export function LibActions({ lib, location, onChanged, reveal }: { lib: ProjectL
         {canUpdate && <Button size="sm" variant="primary" disabled={busy} data-testid="lib-update" onClick={async () => { if (await runLibOp(window.api.cli.upgradeLib(lib.name), `Обновление ${lib.name}`)) onChanged() }}>Обновить до {latest}</Button>}
         <Button size="sm" disabled={busy} onClick={() => reveal(lib.path)}>В папке</Button>
         {location === 'user'
-          ? <Button size="sm" disabled={busy} data-testid="lib-remove" onClick={() => void remove(lib.name)}>Удалить</Button>
+          ? <Button size="sm" disabled={busy || !status || ambiguous(lib.name)} data-testid="lib-remove" onClick={() => void remove(lib.name)}>Удалить</Button>
           : <span className="dim lib-actions-note">Входит в ядро платы — удаляется вместе с ним.</span>}
       </div>
+      {location === 'user' && ambiguous(lib.name) && <p className="dim">Есть несколько копий с таким именем. Нажмите «В папке», чтобы найти нужную.</p>}
+      {location === 'user' && checkFailed && <p className="dim">Не удалось проверить копии. Попробуйте заново открыть справочник.</p>}
       {asOld && (
         <div className="ref-warn" data-testid="lib-shadow-old">
-          <b>Старая копия мешает сборке.</b> Она перехватывает <code>#include &lt;{asOld.header}&gt;</code> у {asOld.preferred.name} {asOld.preferred.version}. IDE при сборке берёт актуальную версию, но другие программы (Arduino IDE) возьмут эту.
-          <div className="lib-actions"><Button size="sm" variant="primary" disabled={busy} onClick={() => void remove(lib.name, 'Это старая несовместимая копия.')}>Удалить старую копию</Button></div>
+          <b>Этот заголовок есть в нескольких библиотеках.</b> Для <code>#include &lt;{asOld.header}&gt;</code> IDE выбирает {asOld.preferred.name} {asOld.preferred.version}.
+          {!ambiguous(lib.name) && location === 'user' && <div className="lib-actions"><Button size="sm" disabled={busy} onClick={() => void remove(lib.name)}>Удалить эту копию</Button></div>}
         </div>
       )}
       {asNew && (
         <div className="ref-warn" data-testid="lib-shadow-new">
-          <b>Есть старые копии с тем же заголовком:</b> {asNew.others.map((o) => `${o.name}${o.version ? ' ' + o.version : ''}`).join(', ')}. При сборке в IDE они не используются, но могут ломать сборку в других программах.
-          <div className="lib-actions">{asNew.others.map((o) => <Button key={o.dir} size="sm" disabled={busy} onClick={() => void remove(o.name, 'Это старая несовместимая копия.')}>Удалить {o.name}{o.version ? ' ' + o.version : ''}</Button>)}</div>
+          <b>Другие библиотеки с тем же заголовком</b> · {asNew.others.map((o) => `${o.name}${o.version ? ' ' + o.version : ''}`).join(', ')}.
+          <div className="lib-actions">{asNew.others.filter((o) => !ambiguous(o.name)).map((o) => <Button key={o.dir} size="sm" disabled={busy} onClick={() => void remove(o.name)}>Удалить {o.name}{o.version ? ' ' + o.version : ''}</Button>)}</div>
         </div>
       )}
     </>

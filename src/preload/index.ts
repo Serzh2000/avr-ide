@@ -178,7 +178,7 @@ const api = {
     catalogSearch: (q: string) => inv<import('../main/libs/catalog').CatalogLibrary[] | null>('libs:catalog-search', q),
     catalogEntry: (name: string) => inv<import('../main/libs/catalog').CatalogLibrary | null>('libs:catalog-entry', name),
     openWebsite: (name: string) => inv<boolean>('libs:open-website', name),
-    shadowed: () => inv<import('../main/libs/shadowing').ShadowedLibrary[]>('libs:shadowed'),
+    shadowed: (fqbn: string) => inv<import('../main/libs/shadowing').ShadowedLibrariesInfo>('libs:shadowed', fqbn),
     dependencyPlan: (root: string, fqbn: string) => inv<import('../main/libs/dependencies').DependencyPlan>('libs:dependency-plan', root, fqbn),
     restoreDependencies: (root: string, fqbn: string, refresh: boolean, choice: string | null) =>
       inv<{ opId: number }>('libs:restore-dependencies', root, fqbn, refresh, choice)
@@ -227,6 +227,7 @@ const api = {
   examples: {
     list: (force = false) => inv<ExamplesList>('examples:list', force),
     preview: (id: string) => inv<ExamplePreview>('examples:preview', id),
+    releasePreview: (id: string) => ipcRenderer.invoke('examples:release-preview', id),
     /** id примера по пути к его .ino (null — путь не в папке библиотек). */
     idForPath: (path: string) => inv<string | null>('examples:id-for-path', path),
     suggestName: (id: string, label: string) => inv<string>('examples:suggest-name', id, label),

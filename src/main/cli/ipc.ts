@@ -1,13 +1,17 @@
 import { BrowserWindow, dialog, ipcMain, type WebContents } from 'electron'
 import { spawn, type ChildProcess } from 'child_process'
 import { readFile, readdir } from 'fs/promises'
-import { basename, dirname, extname, join } from 'path'
+import { join } from 'path'
 import { findCli, INSTALL_HELP, statusFromPath } from './binary'
 import { setCliPath } from '../files/store'
+import { openedProject } from '../files/ipc'
 import { hasUploadDefaults, SKETCH_YAML } from '../files/sketchyaml'
 import { parseBoardDetails } from './details'
-import { findArchShadowed, findShadowedLibraries, pinArgs, shadowNote } from '../libs/shadowing'
+import { resolveMainSketch } from './sketch'
+import { ARCH_HEADERS, duplicateLibraryNames, findArchShadowed, findShadowedLibraries, pinArgs, shadowNote } from '../libs/shadowing'
 import type { ShadowedLibrary } from '../libs/shadowing'
+import { defaultProfile } from '../libs/dependencies'
+import { readLibraryRequests } from '../libs/project-dependencies'
 import { isBaud, isCoreId, isFqbn, isLibName, isPort, isQuery, isUrl } from './validate'
 import type { BoardDetails, BoardEntry, CliResult, CliStatus, CoreInfo, EspUrlsStatus, LibInfo, OpKind, PortInfo } from './types'
 
@@ -66,63 +70,97 @@ async function json<T>(args: string[]): Promise<CliResult<T>> {
 // ---------- Текущая операция (одна за раз) ----------
 
 let opSeq = 0
-let current: { id: number; kind: OpKind; child: ChildProcess | null; abort: AbortController; cancelled: boolean } | null = null
+interface Operation { id: number; kind: OpKind; child: ChildProcess | null; abort: AbortController; cancelled: boolean }
+let current: Operation | null = null
 let monitor: ChildProcess | null = null
+const busyError = (): ReturnType<typeof fail> => fail('Уже выполняется другая операция. Дождитесь окончания или нажмите «Отмена».')
+const newOperation = (kind: OpKind): Operation => ({ id: ++opSeq, kind, child: null, abort: new AbortController(), cancelled: false })
 
 function send(wc: WebContents, channel: string, payload: unknown): void {
   if (!wc.isDestroyed()) wc.send(channel, payload)
 }
 
-let preparing = 0
-let cancelOnStart = false
-
-/** Подготовка сборки (async) до startOp: отмена в это окно не теряется. */
-async function withPreparedBuild(fqbn: string, start: (pin: { args: string[]; note?: string }) => CliResult<{ opId: number }>): Promise<CliResult<{ opId: number }>> {
-  if (preparing === 0) cancelOnStart = false
-  preparing++
-  let pin: { args: string[]; note?: string }
-  try { pin = await pinnedLibraries(fqbn) } finally { preparing-- }
-  const r = start(pin)
-  if (cancelOnStart && r.ok && current) {
-    cancelOnStart = false
-    current.cancelled = true
-    current.abort.abort()
-    if (current.child) killTree(current.child)
+/** Бронируем операцию до чтения файлов проекта. Отмена не запускает CLI. */
+async function withPreparedBuild(wc: WebContents, path: unknown, fqbn: string, port?: string | null): Promise<CliResult<{ opId: number }>> {
+  if (current) return busyError()
+  const kind = port === undefined ? 'compile' : 'upload'
+  const op = newOperation(kind)
+  const { signal } = op.abort
+  current = op
+  try {
+    const { root, revision } = openedProject()
+    const sketch = await resolveMainSketch(root, path)
+    signal.throwIfAborted()
+    let yaml = ''
+    try { yaml = await readFile(join(sketch.dir, SKETCH_YAML), { encoding: 'utf8', signal }) } catch (e) {
+      if (port === null && (e as NodeJS.ErrnoException).code !== 'ENOENT' && !signal.aborted) {
+        return fail('Не удалось прочитать sketch.yaml. Проверьте файл и повторите загрузку.')
+      }
+    }
+    signal.throwIfAborted()
+    if (port === null && hasUploadDefaults(yaml)) {
+      return fail('В sketch.yaml задан порт или профиль по умолчанию. Для загрузки без COM-порта удалите default_port или default_profile и сохраните файл.')
+    }
+    const pin = await pinnedLibraries(fqbn, sketch.dir, yaml, signal)
+    signal.throwIfAborted()
+    const checked = await resolveMainSketch(root, path)
+    signal.throwIfAborted()
+    if (openedProject().revision !== revision || checked.dir !== sketch.dir || checked.file !== sketch.file) {
+      return fail('Открытый скетч сменился. Запустите сборку или загрузку заново.')
+    }
+    const args = ['compile', ...(kind === 'upload' ? ['--upload'] : []), '-v', '--fqbn', fqbn,
+      ...pin.args, ...(port ? ['--port', port] : []), '--no-color', checked.dir]
+    return startOp(wc, kind, args, pin.note, op)
+  } catch (e) {
+    if (signal.aborted) {
+      send(wc, 'cli:done', { opId: op.id, kind, code: null, cancelled: true })
+      return { ok: true, data: { opId: op.id } }
+    }
+    return fail(e instanceof Error ? e.message : String(e))
+  } finally {
+    if (current === op && !op.child) current = null
   }
-  return r
 }
 
 let userDirCache: { bin: string; dir: string | undefined; data: string | undefined; at: number } | null = null
+async function libraryDirs(bin: string, fresh = false): Promise<{ dir?: string; data?: string }> {
+  if (fresh || !userDirCache || userDirCache.bin !== bin || Date.now() - userDirCache.at > 5 * 60_000) {
+    const first = async (key: string): Promise<string> => {
+      const r = await capture(bin, ['config', 'get', key], undefined, 8000)
+      return r.code === 0 ? r.stdout.trim().split(/\r?\n/)[0]?.trim() ?? '' : ''
+    }
+    const [dir, data] = await Promise.all([first('directories.user'), first('directories.data')])
+    userDirCache = { bin, dir: dir || undefined, data: data || undefined, at: Date.now() }
+  }
+  return userDirCache
+}
 
 /**
  * Закрепить нужные библиотеки (см. libs/shadowing): актуальные сетевые, если рядом лежат старые копии,
  * и подходящие плате, если заголовок перехватывает библиотека для другой платы (ServoESP32 вместо Servo на Uno).
  */
-async function pinnedLibraries(fqbn: string): Promise<{ args: string[]; note?: string }> {
+async function pinnedLibraries(fqbn: string, root: string, yaml: string, signal: AbortSignal): Promise<{ args: string[]; note?: string }> {
   try {
     const f = findCli()
-    if (!f) return { args: [] }
-    if (!userDirCache || userDirCache.bin !== f.path || Date.now() - userDirCache.at > 5 * 60_000) {
-      const first = async (key: string): Promise<string> => {
-        const r = await capture(f.path, ['config', 'get', key], undefined, 8000)
-        return r.code === 0 ? r.stdout.trim().split(/\r?\n/)[0]?.trim() ?? '' : ''
-      }
-      const [dir, data] = await Promise.all([first('directories.user'), first('directories.data')])
-      userDirCache = { bin: f.path, dir: dir || undefined, data: data || undefined, at: Date.now() }
-    }
+    if (!f || defaultProfile(yaml)) return { args: [] }
+    const declared = await readLibraryRequests(root, signal)
+    signal.throwIfAborted()
+    const dirs = await libraryDirs(f.path)
+    signal.throwIfAborted()
+    const arch = fqbn.split(':')[1] ?? ''
     const notes: string[] = []
     const all: ShadowedLibrary[] = []
-    if (userDirCache.dir) {
-      const shadowed = await findShadowedLibraries(join(userDirCache.dir, 'libraries'))
+    if (dirs.dir) {
+      const shadowed = await findShadowedLibraries(join(dirs.dir, 'libraries'), { arch, declared })
       if (shadowed.length) {
         all.push(...shadowed)
-        notes.push('Найдены старые копии сетевых библиотек — для сборки закреплены актуальные версии.\n' + shadowNote(shadowed))
+        notes.push('Выбраны версии сетевых библиотек для этого проекта.\n' + shadowNote(shadowed))
       }
     }
-    const arch = fqbn.split(':')[1] ?? ''
-    const roots = [userDirCache.dir && join(userDirCache.dir, 'libraries'), userDirCache.data && join(userDirCache.data, 'libraries')].filter((x): x is string => !!x)
+    const roots = [dirs.dir && join(dirs.dir, 'libraries'), dirs.data && join(dirs.data, 'libraries')].filter((x): x is string => !!x)
     if (arch && roots.length) {
-      const byArch = await findArchShadowed(roots, arch)
+      signal.throwIfAborted()
+      const byArch = await findArchShadowed(roots, arch, ARCH_HEADERS, declared)
       if (byArch.length) {
         all.push(...byArch)
         notes.push('Библиотеки для другой платы не используются:\n' + shadowNote(byArch))
@@ -135,16 +173,17 @@ async function pinnedLibraries(fqbn: string): Promise<{ args: string[]; note?: s
   }
 }
 
-function startOp(wc: WebContents, kind: OpKind, args: string[], note?: string): CliResult<{ opId: number }> {
+function startOp(wc: WebContents, kind: OpKind, args: string[], note?: string, reserved?: Operation): CliResult<{ opId: number }> {
   const f = findCli()
   if (!f) return fail(INSTALL_HELP, true)
-  if (current) return fail('Уже выполняется другая операция. Дождитесь окончания или нажмите «Отмена».')
+  if (current && current !== reserved) return busyError()
   // Порт нельзя держать открытым во время прошивки
   if (kind === 'upload') stopMonitor()
 
-  const opId = ++opSeq
+  const op = reserved ?? newOperation(kind)
+  const opId = op.id
   const child = spawn(f.path, args, { windowsHide: true, shell: false })
-  const op = { id: opId, kind, child, abort: new AbortController(), cancelled: false }
+  op.child = child
   current = op
   if (note) send(wc, 'cli:log', { opId, stream: 'info', text: note + '\n' })
   send(wc, 'cli:log', { opId, stream: 'info', text: `$ arduino-cli ${args.join(' ')}\n` })
@@ -267,23 +306,6 @@ function stopMonitor(): void {
     killTree(monitor)
     monitor = null
   }
-}
-
-/** Проверяет, что путь — это .ino в папке с тем же именем (требование arduino-cli). */
-function sketchDir(inoPath: unknown): { ok: true; dir: string } | { ok: false; error: string } {
-  if (typeof inoPath !== 'string' || extname(inoPath).toLowerCase() !== '.ino') {
-    return { ok: false, error: 'Сначала сохраните скетч как файл .ino.' }
-  }
-  const dir = dirname(inoPath)
-  if (basename(dir) !== basename(inoPath, extname(inoPath))) {
-    return {
-      ok: false,
-      error:
-        `Скетч должен лежать в папке с тем же именем, что и файл (${basename(inoPath, '.ino')}/${basename(inoPath)}). ` +
-        'Используйте «Сохранить как…» — папка будет создана автоматически.'
-    }
-  }
-  return { ok: true, dir }
 }
 
 // ---------- Разбор JSON разных версий arduino-cli ----------
@@ -455,7 +477,18 @@ export function registerCliIpc(): void {
 
   ipcMain.handle('cli:lib-uninstall', (e, name: unknown) => {
     if (!isLibName(name)) return fail('Недопустимое имя библиотеки.')
-    return startOp(e.sender, 'lib-install', ['lib', 'uninstall', (name as string).replace(/@.*$/, ''), '--no-color'])
+    const f = findCli()
+    if (!f) return fail(INSTALL_HELP, true)
+    const requested = (name as string).replace(/@.*$/, '')
+    return startAsyncOp(e.sender, 'lib-install', async (ctx) => {
+      const { dir } = await libraryDirs(f.path, true)
+      if (!dir) throw new Error('Не удалось определить папку библиотек Arduino.')
+      ctx.signal.throwIfAborted()
+      if ((await duplicateLibraryNames(join(dir, 'libraries'))).includes(requested.toLowerCase())) {
+        throw new Error(`Есть несколько библиотек «${requested}». Откройте нужную папку, чтобы выбрать копию.`)
+      }
+      return ctx.runCli(['lib', 'uninstall', requested, '--no-color'])
+    })
   })
 
   // Все платы установленных ядер (для выбора платы)
@@ -509,33 +542,19 @@ export function registerCliIpc(): void {
 
   ipcMain.handle('cli:compile', async (e, path: unknown, fqbn: unknown) => {
     if (!isFqbn(fqbn)) return fail('Недопустимый FQBN платы.')
-    const s = sketchDir(path)
-    if (!s.ok) return fail(s.error)
     // -v: arduino-cli печатает этапы («Compiling core…»); длинные строки с командами компилятора отбрасываются в startOp
-    return withPreparedBuild(fqbn, (pin) => startOp(e.sender, 'compile', ['compile', '-v', '--fqbn', fqbn, ...pin.args, '--no-color', s.dir], pin.note))
+    return withPreparedBuild(e.sender, path, fqbn)
   })
 
   // port === null — прошивка без порта (ST-Link/DFU, режим BOOTSEL у RP2040): флаг --port не передаётся
   ipcMain.handle('cli:upload', async (e, path: unknown, fqbn: unknown, port: unknown) => {
     if (!isFqbn(fqbn)) return fail('Недопустимый FQBN платы.')
     if (port !== null && !isPort(port)) return fail('Недопустимое имя порта (ожидается COMn или /dev/...).')
-    const s = sketchDir(path)
-    if (!s.ok) return fail(s.error)
-    if (port === null) {
-      try {
-        const yaml = await readFile(join(s.dir, SKETCH_YAML), 'utf8')
-        if (hasUploadDefaults(yaml)) return fail('В sketch.yaml задан порт или профиль по умолчанию. Для загрузки без COM-порта удалите default_port или default_profile и сохраните файл.')
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return fail('Не удалось прочитать sketch.yaml. Проверьте файл и повторите загрузку.')
-      }
-    }
     // compile --upload: собирает (если нужно) и прошивает за один вызов
-    return withPreparedBuild(fqbn, (pin) => startOp(e.sender, 'upload', ['compile', '--upload', '-v', '--fqbn', fqbn, ...pin.args, ...(port ? ['--port', port] : []), '--no-color', s.dir], pin.note))
+    return withPreparedBuild(e.sender, path, fqbn, port)
   })
 
   ipcMain.handle('cli:cancel', () => {
-    // «Стоп» пришёл, пока сборка готовится (поиск старых копий библиотек): отменим сразу после старта
-    if (!current && preparing > 0) { cancelOnStart = true; return true }
     if (!current) return false
     current.cancelled = true
     current.abort.abort()

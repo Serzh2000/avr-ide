@@ -396,6 +396,7 @@
       return {
         list: async () => ok({ libs, scannedAt: Date.now(), truncated: false }),
         preview: async (id) => ok({ name: id, files: [{ name: 'Example.ino', content: blink, cut: false }, { name: 'config.h', content: '#define LED 2\n', cut: false }] }),
+        releasePreview: async () => {},
         suggestName: async (id, label) => ok((label.split(' / ').pop() || 'Example').replace(/[^A-Za-z0-9_]+/g, '_')),
         copy: async (id, name) => {
           const r = BOOK + SEP + name

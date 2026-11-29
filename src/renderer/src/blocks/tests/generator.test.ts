@@ -7,6 +7,37 @@ const prog = (loop: object, variables: object[] = []): object => ({
   ...(variables.length ? { variables } : {})
 })
 const num = (n: number): object => ({ block: { type: 'math_number', fields: { NUM: n } } })
+const get = (id: string): object => ({ block: { type: 'variables_get', fields: { VAR: { id } } } })
+
+test('блоки: двойная смена знака оставляет значение переменной прежним', () => {
+  const neg = (input: object): object => ({ block: { type: 'math_single', fields: { OP: 'NEG' }, inputs: { NUM: input } } })
+  const json = prog({ block: { type: 'serial_println', inputs: { TEXT: neg(neg(get('x'))) } } }, [{ id: 'x', name: 'x' }])
+  const { code } = sketchFromJson(json, 'uno')
+  const expr = /Serial\.println\((.+)\);/.exec(code)?.[1]
+  assert.equal(expr, '-(-x)')
+  assert.deepEqual(Function('x', `const result = ${expr}; return [result, x]`)(5), [5, 5])
+})
+
+test('блоки: цикл с выражениями вычисляет границы и шаг один раз и идёт в нужную сторону', () => {
+  const json = prog({ block: { type: 'controls_for', fields: { VAR: { id: 'counter' } }, inputs: {
+    FROM: get('start'), TO: get('end'), BY: get('step'),
+    DO: { block: { type: 'serial_println', inputs: { TEXT: get('counter') } } }
+  } } }, ['counter', 'start', 'end', 'step'].map((id) => ({ id, name: id })))
+  const { code } = sketchFromJson(json, 'uno')
+  assert.match(code, /const auto _avride_for_start_0 = start;/)
+  assert.match(code, /const auto _avride_for_end_0 = end;/)
+  assert.match(code, /auto _avride_for_step_0 = step;/)
+  const loop = code.split('void loop() {\n')[1].replace(/\bconst (?:auto|bool)\b/g, 'const').replace(/\bauto\b/g, 'let')
+  const run = Function('start', 'end', 'step', 'Serial', `let counter; ${loop.slice(0, loop.lastIndexOf('}'))}`)
+  for (const [start, end, step, expected] of [[5, 1, 2, [5, 3, 1]], [1, 5, -2, [1, 3, 5]], [3, 1, 0, [3, 2, 1]]] as const) {
+    const actual: number[] = []
+    run(start, end, step, { println: (n: number) => {
+      assert.ok(actual.length < 10, 'цикл должен завершиться')
+      actual.push(n)
+    } })
+    assert.deepEqual(actual, expected)
+  }
+})
 
 test('блоки: стартовая программа — мигание и приветствие', () => {
   const { code, libraries, loose } = sketchFromJson(STARTER, 'uno')

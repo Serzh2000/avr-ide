@@ -159,7 +159,7 @@ function inferTypes(ws: Blockly.Workspace, ctx: Ctx): void {
       else if (b.type === 'math_change') put(b.getFieldValue('VAR'), isInt(valueType(b.getInputTargetBlock('DELTA'), ctx)) ? 'int' : 'float')
       else if (b.type === 'controls_for') {
         const t = ['FROM', 'TO', 'BY'].map((n) => valueType(b.getInputTargetBlock(n), ctx)).reduce(merge, null)
-        put(b.getFieldValue('VAR'), t === 'float' ? 'float' : 'int')
+        put(b.getFieldValue('VAR'), t === 'float' || t === 'long' ? t : 'int')
       } else if (b.type === 'procedures_callnoreturn' || b.type === 'procedures_callreturn') {
         const def = Blockly.Procedures.getDefinition(b.getFieldValue('NAME'), ws)
         const params = (def as unknown as { getVarModels?: () => Blockly.IVariableModel<Blockly.IVariableState>[] })?.getVarModels?.() ?? []
@@ -320,7 +320,16 @@ F.controls_for = (b, g) => {
     const step = Math.abs(Number(by)) || 1
     return `for (${v} = ${from}; ${v} ${down ? '>=' : '<='} ${to}; ${v} ${down ? '-=' : '+='} ${step}) {\n${g.s(b, 'DO')}}\n`
   }
-  return `for (${v} = ${from}; (${by}) > 0 ? ${v} <= ${to} : ${v} >= ${to}; ${v} += ${by}) {\n${g.s(b, 'DO')}}\n`
+  const id = g.ctx.loopVar++
+  const start = `_avride_for_start_${id}`
+  const end = `_avride_for_end_${id}`
+  const step = `_avride_for_step_${id}`
+  const down = `_avride_for_down_${id}`
+  return `{\n  const auto ${start} = ${from};\n  const auto ${end} = ${to};\n  auto ${step} = ${by};\n`
+    + `  if (${step} < 0) ${step} = -${step};\n  if (${step} == 0) ${step} = 1;\n`
+    + `  const bool ${down} = ${start} > ${end};\n`
+    + `  for (${v} = ${start}; ${down} ? ${v} >= ${end} : ${v} <= ${end}; ${down} ? ${v} -= ${step} : ${v} += ${step}) {\n`
+    + `${g.prefixLines(g.s(b, 'DO'), g.INDENT)}  }\n}\n`
 }
 F.controls_flow_statements = (b) => (b.getFieldValue('FLOW') === 'BREAK' ? 'break;\n' : 'continue;\n')
 
@@ -340,7 +349,10 @@ F.math_arithmetic = (b, g) => {
 }
 F.math_single = (b, g) => {
   const op = b.getFieldValue('OP') as string
-  if (op === 'NEG') return [`-${g.v(b, 'NUM', Order.UNARY)}`, Order.UNARY]
+  if (op === 'NEG') {
+    const num = g.v(b, 'NUM', Order.UNARY)
+    return [num.startsWith('-') ? `-(${num})` : `-${num}`, Order.UNARY]
+  }
   const x = g.v(b, 'NUM', Order.NONE)
   const fn: Record<string, string> = { ROOT: `sqrt(${x})`, ABS: `fabs(${x})`, LN: `log(${x})`, LOG10: `log10(${x})`, EXP: `exp(${x})`, POW10: `pow(10, ${x})` }
   return [fn[op] ?? x, Order.POSTFIX]

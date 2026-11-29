@@ -1,6 +1,7 @@
 // Ключи arm-none-eabi-gcc для проекта и конфигурации (чистые функции, без Electron и файловой системы).
 // Источники ключей: документация GCC для ARM (-mcpu, -mfpu, -mfloat-abi), соглашения STM32CubeIDE (-ffunction-sections, --specs=nano.specs, -Wl,--gc-sections).
 import type { BuildConfiguration, CoreKind, FloatAbi, FpuKind, ProProject } from '../project/types'
+import { isSafeExtraFlag } from '../project/validate'
 
 export type Lang = 'c' | 'cpp' | 'asm'
 
@@ -29,14 +30,15 @@ export function archFlags(t: ProProject['target']): string[] {
   return f
 }
 
-const LINK_ONLY = /^(-Wl,|-l|-L|-T|--specs=|-static$|-nostartfiles$|-nostdlib$|-nodefaultlibs$|-u\b|-Xlinker)/
-const BOTH = /^(-m|-flto|-fuse-linker-plugin)/
+const LINK_ONLY = /^(?:-Wl,|-l)/
+const BOTH = /^(?:-m|-f(?:no-)?lto$)/
 
 /** Разделение пользовательских ключей: что идёт компилятору, а что — компоновщику. */
 export function splitExtra(extra: string[]): { compile: string[]; link: string[] } {
   const compile: string[] = []
   const link: string[] = []
   for (const a of extra) {
+    if (!isSafeExtraFlag(a)) throw new Error(`Ключ «${a}» не разрешён. Уберите его из дополнительных ключей GCC.`)
     if (LINK_ONLY.test(a)) link.push(a)
     else { compile.push(a); if (BOTH.test(a)) link.push(a) }
   }
@@ -62,7 +64,7 @@ export const debugFlag = (c: BuildConfiguration): string | null => (c.debugLevel
 /** Все ключи для конфигурации. deviceDefine — макрос устройства из базы чипов (добавляется, если его нет в defines проекта). */
 export function flagsFor(project: ProProject, configuration: string, deviceDefine?: string): FlagSet {
   const cfg = project.configurations[configuration]
-  if (!cfg) throw new Error(`В проекте нет конфигурации «${configuration}».`)
+  if (!Object.hasOwn(project.configurations, configuration) || !cfg) throw new Error(`В проекте нет конфигурации «${configuration}».`)
   const defs: string[] = []
   for (const d of [...(deviceDefine ? [deviceDefine] : []), ...project.defines, ...cfg.defines]) if (d && !defs.includes(d)) defs.push(d)
   const { compile, link } = splitExtra(cfg.extraFlags)

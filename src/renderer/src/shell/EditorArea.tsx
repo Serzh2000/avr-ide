@@ -260,7 +260,7 @@ export default function EditorArea(): ReactNode {
         )}
         {has('ref') && <div className="view scroll-host" hidden={activeId !== 'ref'}><ReferencePanel initialQuery={refQuery} platform={platform ?? undefined} sketchCode={sketchCode} /></div>}
         {has('ui') && <div className="view" hidden={activeId !== 'ui'}>{needsEsp(host.platform) ? <NotEspStub tool="Конструктор ESPUI" platform={host.platform} /> : <UiBuilder host={host} />}</div>}
-        {has('blocks') && <div className="view" hidden={activeId !== 'blocks'}><BlocksView /></div>}
+        {has('blocks') && <div className="view" hidden={activeId !== 'blocks'}><BlocksView key={root} /></div>}
         {has('web') && <div className="view" hidden={activeId !== 'web'}><WebDesigner host={proMode ? undefined : host} fqbn={proMode ? undefined : fqbn} /></div>}
         {has('example') && <div className="view" hidden={activeId !== 'example'}><ExampleView /></div>}
         {has('pins') && <div className="view" hidden={activeId !== 'pins'}><PinsView /></div>}

@@ -1,8 +1,9 @@
 // BuildProvider Pro-режима: сборка проекта arm-none-eabi-gcc встроенным планировщиком на Node (без make):
 // компиляция .c/.cpp/.s → .o с зависимостями .d, инкрементальность, параллельность по числу ядер, компоновка, objcopy (.bin/.hex), размер и разбор карты.
 import { availableParallelism } from 'os'
+import { lstatSync, realpathSync } from 'fs'
 import { mkdir, readdir, readFile, rm, stat, writeFile } from 'fs/promises'
-import { join } from 'path'
+import { join, relative } from 'path'
 import type { BuildPlan, BuildProvider, BuildResult, Diagnostic, MapReport, ProjectContext, RunOptions, SizeReport } from '../interfaces'
 import { chipRecordForProject } from '../support/support'
 import { STARTUP_PLACEHOLDER } from '../project/scaffold'
@@ -33,6 +34,33 @@ const secs = (ms: number): string => (ms / 1000).toFixed(1).replace('.', ',') + 
 
 const withUsed = (x: RegionUsage, used: number): RegionUsage => ({ ...x, used, pct: x.length ? Math.round((used / x.length) * 1000) / 10 : 0, overflow: used > x.length })
 
+/** Папка сборки должна быть обычной папкой внутри реального корня проекта. */
+function checkedBuildDir({ root, configuration }: ProjectContext): string {
+  if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(configuration)) throw new BuildBlocked('config', 'Неверное имя конфигурации.')
+  const build = join(realpathSync(root), 'build')
+  const dir = join(build, configuration)
+  for (const path of [build, dir]) {
+    const info = lstatSync(path, { throwIfNoEntry: false })
+    if (info && (!info.isDirectory() || relative(path, realpathSync(path)) !== '')) {
+      throw new BuildBlocked('config', 'Папка сборки перенаправлена. Используйте обычную папку build внутри проекта.')
+    }
+  }
+  return dir
+}
+
+function elfStamp(file: string): string | null {
+  const s = lstatSync(file, { throwIfNoEntry: false })
+  return s?.isFile() && s.size > 0 ? [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(':') : null
+}
+
+const dirKey = (path: string): string => process.platform === 'win32' ? path.toLowerCase() : path
+
+function buildIdentity({ project: p, configuration }: ProjectContext): string {
+  // Выбор программатора и настройки отладчика не меняют образ программы.
+  return JSON.stringify([p.name, p.target, p.sources, p.includes, p.defines, p.linkerScript, p.startupFile,
+    p.toolchain, p.configurations[configuration]])
+}
+
 export interface FullReport {
   configuration: string
   at: number
@@ -46,6 +74,8 @@ export class ArmGccBuildProvider implements BuildProvider {
   readonly id = 'arm-none-eabi-gcc'
   readonly implemented = true
   private readonly toolchain: () => Promise<ToolchainInfo | null>
+  private readonly active = new Set<string>()
+  private readonly built = new Map<string, { configuration: string; manifest: string; stamp: string }>()
   constructor(toolchain: () => Promise<ToolchainInfo | null>) { this.toolchain = toolchain }
 
   // ---------- файлы ----------
@@ -121,6 +151,40 @@ export class ArmGccBuildProvider implements BuildProvider {
   }
 
   async build(ctx: ProjectContext, opts: RunOptions = {}): Promise<BuildResult> {
+    const dir = checkedBuildDir(ctx)
+    const key = dirKey(dir)
+    if (this.active.has(key)) throw new BuildBlocked('config', 'Дождитесь окончания операции с папкой сборки.')
+    const reuseElf = this.builtElf(ctx) !== null
+    this.built.delete(key)
+    this.active.add(key)
+    try {
+      const result = await this.runBuild(ctx, opts, reuseElf)
+      if (opts.signal?.aborted) return { ...result, ok: false, cancelled: true }
+      if (result.ok) {
+        const stamp = checkedBuildDir(ctx) === dir ? elfStamp(join(dir, ctx.project.name + '.elf')) : null
+        if (!stamp) throw new BuildBlocked('config', 'После сборки не найден файл программы. Повторите сборку.')
+        if (this.built.size >= 32) this.built.delete(this.built.keys().next().value!)
+        this.built.set(key, { configuration: ctx.configuration, manifest: buildIdentity(ctx), stamp })
+      }
+      return result
+    } finally {
+      this.active.delete(key)
+    }
+  }
+
+  /** Возвращает только ELF успешной сборки в этом сеансе IDE. */
+  builtElf(ctx: ProjectContext): string | null {
+    try {
+      const dir = checkedBuildDir(ctx)
+      const key = dirKey(dir)
+      const record = this.built.get(key)
+      if (this.active.has(key) || record?.configuration !== ctx.configuration || record.manifest !== buildIdentity(ctx)) return null
+      const file = join(dir, ctx.project.name + '.elf')
+      return elfStamp(file) === record.stamp ? file : null
+    } catch { return null }
+  }
+
+  private async runBuild(ctx: ProjectContext, opts: RunOptions, reuseElf: boolean): Promise<BuildResult> {
     const t0 = Date.now()
     const log = (s: string): void => opts.onLog?.(s)
     const tc = await this.preflight(ctx)
@@ -170,7 +234,8 @@ export class ArmGccBuildProvider implements BuildProvider {
     // компоновка
     const link = plan.link
     let ldAll = ''
-    if (await needsLink(plan, state, todo.length > 0, fs)) {
+    if (!reuseElf || await needsLink(plan, state, todo.length > 0, fs)) {
+      await rm(join(root, link.elf), { force: true })
       await writeFile(join(root, ...link.rsp.split('/')), link.rspText, 'utf8')
       log(`[линковка] LD ${link.elf}`)
       let ldText = ''
@@ -217,9 +282,17 @@ export class ArmGccBuildProvider implements BuildProvider {
   }
 
   async clean(ctx: ProjectContext, opts: RunOptions = {}): Promise<void> {
-    const dir = join(ctx.root, ...outDirOf(ctx.configuration).split('/'))
-    await rm(dir, { recursive: true, force: true })
-    opts.onLog?.(`Удалено: ${outDirOf(ctx.configuration)}`)
+    const dir = checkedBuildDir(ctx)
+    const key = dirKey(dir)
+    if (this.active.has(key)) throw new BuildBlocked('config', 'Дождитесь окончания сборки перед очисткой.')
+    this.active.add(key)
+    this.built.delete(key)
+    try {
+      await rm(dir, { recursive: true, force: true })
+      opts.onLog?.(`Удалено: ${outDirOf(ctx.configuration)}`)
+    } finally {
+      this.active.delete(key)
+    }
   }
 
   async size(ctx: ProjectContext): Promise<SizeReport> {

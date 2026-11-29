@@ -1,5 +1,6 @@
 // Сканирование диска: примеры ядер, встроенных и установленных библиотек. Результат кэшируется, объём ограничен.
 import { readdir, readFile, stat } from 'fs/promises'
+import { createHash } from 'node:crypto'
 import { homedir } from 'os'
 import { basename, dirname, join, resolve } from 'path'
 import { isInside } from '../files/paths'
@@ -31,12 +32,30 @@ const MAX_DEPTH = 3
 const CACHE_MS = 30_000
 const PREVIEW_CUT = 120_000
 
-let generation = 0
 /** id → папка примера. Хранится только в main: renderer получает лишь идентификаторы. */
 let registry = new Map<string, string>()
+const previews = new Map<number, { id: string; dir: string }>()
 let cache: ExamplesList | null = null
+let scanning: Promise<ExamplesList> | null = null
 
-export const exampleDir = (id: unknown): string | null => (typeof id === 'string' ? registry.get(id) ?? null : null)
+export function exampleDir(id: unknown, owner?: number): string | null {
+  if (typeof id !== 'string') return null
+  const preview = owner === undefined ? undefined : previews.get(owner)
+  return registry.get(id) ?? (preview?.id === id ? preview.dir : null)
+}
+
+export function retainPreview(owner: number, id: string, dir: string): void {
+  previews.set(owner, { id, dir })
+}
+
+export function releasePreview(owner: number, id?: string): void {
+  if (id === undefined || previews.get(owner)?.id === id) previews.delete(owner)
+}
+
+const pathId = (p: string): string => {
+  const path = resolve(p)
+  return createHash('sha256').update(process.platform === 'win32' ? path.toLowerCase() : path).digest('hex')
+}
 
 async function isDir(p: string): Promise<boolean> {
   const s = await stat(p).catch(() => null)
@@ -88,8 +107,13 @@ async function cliDirs(): Promise<{ data: string; user: string }> {
 }
 
 export async function scanExamples(force = false): Promise<ExamplesList> {
+  if (scanning) return scanning
   if (!force && cache && Date.now() - cache.scannedAt < CACHE_MS) return cache
-  const gen = ++generation
+  scanning = scan()
+  try { return await scanning } finally { scanning = null }
+}
+
+async function scan(): Promise<ExamplesList> {
   const reg = new Map<string, string>()
   let n = 0
   let truncated = false
@@ -109,7 +133,8 @@ export async function scanExamples(force = false): Promise<ExamplesList> {
     const examples: ExampleItem[] = []
     for (const f of found) {
       if (n >= MAX_EXAMPLES) { truncated = true; break }
-      const id = `g${gen}-${n++}`
+      const id = pathId(f.abs)
+      n++
       reg.set(id, f.abs)
       examples.push({ id, name: exampleLabel(f.rel) })
     }
@@ -137,8 +162,7 @@ export async function scanExamples(force = false): Promise<ExamplesList> {
     }
   }
   libs.sort((a, b) => a.name.localeCompare(b.name, 'ru', { sensitivity: 'base' }))
-  // старые id не пропадают: открытый предпросмотр и ссылки из справочника продолжают работать после пересканирования
-  registry = new Map([...registry, ...reg])
+  registry = reg
   cache = { libs, scannedAt: Date.now(), truncated }
   return cache
 }
@@ -159,19 +183,16 @@ export async function previewExample(dir: string): Promise<ExamplePreview> {
   return { name: basename(dir), files }
 }
 
-const norm = (p: string): string => resolve(p).replace(/[\/]+$/, '').toLowerCase()
-
 /** id примера по пути к его .ino (из справочника библиотек проекта). Только для папок библиотек Arduino. */
 export async function exampleIdForPath(p: unknown): Promise<string | null> {
   if (typeof p !== 'string' || !p.toLowerCase().endsWith('.ino')) return null
   const dir = dirname(resolve(p))
   await scanExamples()
-  const want = norm(dir)
-  for (const [id, d] of registry) if (norm(d) === want) return id
+  const id = pathId(dir)
+  if (exampleDir(id)) return id
   const dirs = await cliDirs()
   if (![join(dirs.user, 'libraries'), dirs.data].some((root) => isInside(root, dir))) return null
   if (!(await isDir(dir))) return null
-  const id = `g${generation}-p${registry.size}`
   registry.set(id, dir)
   return id
 }

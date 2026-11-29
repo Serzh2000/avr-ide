@@ -12,7 +12,7 @@ import type { UtilityTab } from './ui'
 
 export type TabKind = UtilityTab | 'file' | 'ref' | 'ui' | 'web' | 'blocks' | 'settings' | 'example' | 'pins'
 export interface Tab { id: string; kind: TabKind; path?: string }
-export interface Doc { content: string; saved: string; mtime: number }
+export interface Doc { content: string; saved: string; mtime: number; editRevision?: number }
 export interface Reveal { path: string; line: number; column?: number; nonce: number }
 
 interface ProjectStore {
@@ -69,18 +69,39 @@ const fail = (text: string): void => useUi.getState().notify(text)
 /** Плата, уже записанная в sketch.yaml (или выбранная при открытии проекта). */
 let projectFqbn = ''
 let flushProjectDrafts: (() => Promise<boolean>) | undefined
+let blocksDraft: { flush: () => Promise<boolean>; hasDirty: () => boolean } | undefined
 
 export function setProjectDraftFlusher(flush: () => Promise<boolean>): void {
   flushProjectDrafts = flush
 }
 
+export function registerBlocksDraft(draft: NonNullable<typeof blocksDraft>): () => void {
+  blocksDraft = draft
+  return () => { if (blocksDraft === draft) blocksDraft = undefined }
+}
+
 export const isDirty = (d: Doc | undefined): boolean => !!d && d.content !== d.saved
+
+// Сохранение из редактора и генерация скетча используют одну очередь для каждого файла.
+const fileWrites = new Map<string, Promise<boolean>>()
+export function queueFileWrite(path: string, write: () => Promise<boolean>): Promise<boolean> {
+  const key = normPath(path)
+  const previous = fileWrites.get(key) ?? Promise.resolve(true)
+  const done = previous.then(write, write).finally(() => {
+    if (fileWrites.get(key) === done) fileWrites.delete(key)
+  })
+  fileWrites.set(key, done)
+  return done
+}
 
 export const useProject = create<ProjectStore>((set, get) => {
   const saveTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  let session = 0
+  let editRevision = 0
 
   /** Сбрасывает всё, связанное с прежним проектом (вкладки не восстанавливаются). */
   const reset = (): void => {
+    session++
     saveTimers.forEach((t) => clearTimeout(t))
     saveTimers.clear()
     useUi.getState().closeFlash()
@@ -92,13 +113,17 @@ export const useProject = create<ProjectStore>((set, get) => {
   }
 
   const loadDoc = async (path: string): Promise<boolean> => {
-    const root = get().root
+    const opened = session
+    const before = get().docs[path]
     const r = await window.api.fs.read(path)
-    if (root !== get().root) return false
+    if (session !== opened) return false
+    if (get().docs[path] !== before) return !!get().docs[path]
     if (!r.ok) { fail(r.error); return false }
+    const { content, mtime } = r.data
+    const revision = before?.content === content ? before.editRevision : undefined
     set((s) => ({
-      docs: { ...s.docs, [path]: { content: r.data.content, saved: r.data.content, mtime: r.data.mtime } },
-      buildRevision: s.buildRevision + (s.docs[path] && s.docs[path].saved !== r.data.content ? 1 : 0)
+      docs: { ...s.docs, [path]: { content, saved: content, mtime, editRevision: revision ?? ++editRevision } },
+      buildRevision: s.buildRevision + (before && before.saved !== content ? 1 : 0)
     }))
     return true
   }
@@ -218,6 +243,7 @@ export const useProject = create<ProjectStore>((set, get) => {
     closeTab: async (id) => {
       const tab = get().tabs.find((t) => t.id === id)
       if (!tab) return true
+      if (tab.kind === 'blocks' && blocksDraft && !(await blocksDraft.flush())) return false
       if (tab.kind === 'file' && tab.path) {
         const d = get().docs[tab.path]
         if (isDirty(d)) {
@@ -239,7 +265,7 @@ export const useProject = create<ProjectStore>((set, get) => {
         }
         const docs = { ...s.docs }
         if (tab.path && tab.path !== s.mainFile) delete docs[tab.path]
-        else if (tab.path && docs[tab.path]) docs[tab.path] = { ...docs[tab.path], content: docs[tab.path].saved }
+        else if (tab.path && isDirty(docs[tab.path])) docs[tab.path] = { ...docs[tab.path], content: docs[tab.path].saved, editRevision: ++editRevision }
         return { tabs, activeId, docs }
       })
       return true
@@ -259,7 +285,7 @@ export const useProject = create<ProjectStore>((set, get) => {
     setContent: (path, content) => {
       const d = get().docs[path]
       if (!d || d.content === content) return
-      set((s) => ({ docs: { ...s.docs, [path]: { ...d, content } }, buildRevision: s.buildRevision + 1 }))
+      set((s) => ({ docs: { ...s.docs, [path]: { ...d, content, editRevision: ++editRevision } }, buildRevision: s.buildRevision + 1 }))
       if (useUi.getState().settings.autosave) {
         clearTimeout(saveTimers.get(path))
         saveTimers.set(path, setTimeout(() => { void get().saveFile(path) }, 1000))
@@ -269,15 +295,21 @@ export const useProject = create<ProjectStore>((set, get) => {
     saveFile: async (path) => {
       const d = get().docs[path]
       if (!d) return false
+      const opened = session
       const content = d.content
-      const r = await window.api.fs.write(path, content)
-      if (!r.ok) { fail(r.error); return false }
-      set((s) => (s.docs[path] ? { docs: { ...s.docs, [path]: { ...s.docs[path], saved: content, mtime: r.data.mtime } } } : {}))
-      return true
+      return queueFileWrite(path, async () => {
+        if (session !== opened) return false
+        const r = await window.api.fs.write(path, content)
+        if (session !== opened) return false
+        if (!r.ok) { fail(r.error); return false }
+        set((s) => (s.docs[path] ? { docs: { ...s.docs, [path]: { ...s.docs[path], saved: content, mtime: r.data.mtime } } } : {}))
+        return true
+      })
     },
 
     saveAll: async () => {
       const root = get().root
+      if (blocksDraft && !(await blocksDraft.flush())) return false
       let allOk = true
       for (const [p, d] of Object.entries(get().docs)) {
         if (root !== get().root) return false
@@ -286,11 +318,12 @@ export const useProject = create<ProjectStore>((set, get) => {
       return allOk && root === get().root
     },
 
-    hasDirty: () => Object.values(get().docs).some(isDirty),
+    hasDirty: () => !!blocksDraft?.hasDirty() || Object.values(get().docs).some(isDirty),
 
     /** Перед закрытием проекта/приложения: предлагает сохранить. false — пользователь отменил. */
     confirmDiscard: async () => {
       if (flushProjectDrafts && !(await flushProjectDrafts())) return false
+      if (blocksDraft && !(await blocksDraft.flush())) return false
       const dirty = Object.entries(get().docs).filter(([, d]) => isDirty(d)).map(([p]) => baseName(p))
       if (!dirty.length) return true
       const a = await confirmDialog({

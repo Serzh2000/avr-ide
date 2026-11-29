@@ -4,7 +4,7 @@ import { join } from 'path'
 import { findCli } from '../cli/binary'
 import type { CliResult } from '../cli/types'
 import { loadCatalog, searchCatalog } from './catalog'
-import { findShadowedLibraries } from './shadowing'
+import { duplicateLibraryNames, findShadowedLibraries, type ShadowedLibrariesInfo } from './shadowing'
 import { describeLibrary, listInstalledLibraries, resetLibCaches, resolveLibraries } from './resolve'
 import type { LibsForSketchOptions, ProjectLibrary } from './types'
 import { guard, inside, needRoot, UserError } from '../files/ipc'
@@ -13,7 +13,7 @@ import { basename } from 'node:path'
 import { isFqbn, isLibName } from '../cli/validate'
 import { startAsyncOp } from '../cli/ipc'
 import { dependencyArgument } from './dependencies'
-import { planProjectDependencies } from './project-dependencies'
+import { planProjectDependencies, readLibraryRequests } from './project-dependencies'
 import { bundledArchive } from './bundled'
 
 // Канал: libs:for-sketch (code, options) → ProjectLibrary[]
@@ -188,10 +188,17 @@ export function registerLibsIpc(): void {
     return true
   }))
   /** Старые копии сетевых библиотек, перехватывающие #include (см. shadowing.ts). */
-  ipcMain.handle('libs:shadowed', () => guard(async () => {
+  ipcMain.handle('libs:shadowed', (_e, fqbn: unknown) => guard(async (): Promise<ShadowedLibrariesInfo> => {
     refreshCliDirs()
     await cliDirsPending
-    return cliDirs?.user ? findShadowedLibraries(join(cliDirs.user, 'libraries')) : []
+    if (!cliDirs?.user) throw new UserError('Не удалось определить папку библиотек Arduino.')
+    const dir = join(cliDirs.user, 'libraries')
+    const declared = await readLibraryRequests(needRoot()).catch(() => [])
+    const arch = isFqbn(fqbn) ? fqbn.split(':')[1] : undefined
+    const [conflicts, duplicateNames] = await Promise.all([
+      findShadowedLibraries(dir, { arch, declared }), duplicateLibraryNames(dir)
+    ])
+    return { conflicts, duplicateNames }
   }))
   ipcMain.handle('libs:for-sketch', async (_e, code: unknown, options?: LibsForSketchOptions): Promise<CliResult<ProjectLibrary[]>> => {
     try {

@@ -12,6 +12,7 @@ export async function writeSketchFileSynced(root: string | null, name: string, c
     return null
   }
   if (useProject.getState().root !== root) return null
+  const before = useProject.getState().docs
   const r = await window.api.fs.writeSketchFile(root, name, content, previous)
   if (!r.ok) {
     if (useProject.getState().root === root) useUi.getState().notify(r.error, { kind: 'error' })
@@ -19,7 +20,12 @@ export async function writeSketchFileSynced(root: string | null, name: string, c
   }
   const p = r.data
   if (useProject.getState().root === root) {
-    useProject.setState((s) => (s.docs[p] ? { docs: { ...s.docs, [p]: { content, saved: content, mtime: Date.now() } } } : {}))
+    useProject.setState((s) => {
+      const doc = s.docs[p]
+      if (!doc) return {}
+      const editorChanged = doc.content !== before[p]?.content || doc.editRevision !== before[p]?.editRevision
+      return { docs: { ...s.docs, [p]: { ...doc, content: editorChanged ? doc.content : content, saved: content, mtime: Date.now() } } }
+    })
     if (/\.(?:h|hpp|c|cpp|ino)$/i.test(name)) useProject.getState().invalidateBuild()
     void useProject.getState().refreshTree()
   }

@@ -5,7 +5,7 @@ import { BrowserWindow, dialog, ipcMain } from 'electron'
 import type { WebContents } from 'electron'
 import { mkdir, readFile, stat, writeFile } from 'fs/promises'
 import { dirname, join } from 'path'
-import { UserError, guard, needRoot } from '../../files/ipc'
+import { UserError, guard, needRoot, openedProject } from '../../files/ipc'
 import type { CliResult } from '../../cli/types'
 import type { ProjectContext } from '../interfaces'
 import { generateLinkerScript } from './linkerGen'
@@ -62,11 +62,12 @@ export interface BuildIpcDeps {
 
 async function loadProject(deps: BuildIpcDeps, configuration: unknown): Promise<ProjectContext> {
   if (typeof configuration !== 'string') throw new UserError('Не выбрана конфигурация.')
-  const root = needRoot()
+  const { root, revision } = openedProject()
   const r = await deps.readProject(root)
+  if (openedProject().revision !== revision) throw new UserError('Проект сменился. Повторите действие.')
   if (!r.found) throw new UserError('В папке нет файла avride.project.json.')
   if (!r.ok) throw new UserError(r.error)
-  if (!r.project.configurations[configuration]) throw new UserError(`В проекте нет конфигурации «${configuration}».`)
+  if (!Object.hasOwn(r.project.configurations, configuration)) throw new UserError(`В проекте нет конфигурации «${configuration}».`)
   return { root, project: r.project, configuration }
 }
 

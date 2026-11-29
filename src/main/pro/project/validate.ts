@@ -15,6 +15,20 @@ const CHIP = /^[A-Za-z][A-Za-z0-9]{2,31}$/
 const DEFINE = /^[A-Za-z_][A-Za-z0-9_]*(=.*)?$/
 const CONFIG_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/
 
+// Только ключи с известным назначением. Для -f, -m и -Wl разрешаем отдельные опции,
+// потому что в этих группах есть и ключи выбора инструментов, файлов и расширений.
+export function isSafeExtraFlag(flag: string): boolean {
+  if (/[\x00-\x1f\x7f]/.test(flag)) return false
+  return /^-(?:O[0-3sgz]?|g(?:[0-3]|gdb[0-3]?|dwarf(?:-[2-5])?)?|std=(?:c|gnu)(?:89|90|99|11|17|18|23|2x|\+\+(?:98|03|11|14|17|20|23|2[ab]))|l(?:m|nosys))$/.test(flag)
+    || /^-D[A-Za-z_]\w*(?:=.*)?$/.test(flag)
+    || /^-U[A-Za-z_]\w*$/.test(flag)
+    || /^-W(?![alp],)[A-Za-z][\w-]*(?:=[\w+-]+)?$/.test(flag)
+    || /^-Wl,--(?:cref|gc-sections|no-gc-sections|print-memory-usage|no-warn-rwx-segments)$/.test(flag)
+    || /^-Wl,-u,[A-Za-z_]\w*$/.test(flag)
+    || /^-f(?:no-)?(?:function-sections|data-sections|exceptions|rtti|threadsafe-statics|strict-aliasing|short-enums|short-wchar|common|fast-math|finite-math-only|unroll-loops|omit-frame-pointer|signed-char|unsigned-char|wrapv|stack-protector(?:-strong|-all)?|lto)$/.test(flag)
+    || /^-m(?:thumb|arm|(?:no-)?unaligned-access|(?:cpu|arch|tune|fpu|float-abi)=[A-Za-z0-9_+.-]+)$/.test(flag)
+}
+
 /** Относительный путь внутри проекта: без «..», диска и начального «/», разделитель — «/». */
 export function isProjectPath(p: string): boolean {
   if (!p || p.length > 260 || p.includes('\\') || p.includes('\0')) return false
@@ -151,6 +165,11 @@ function config(c: Ctx, v: unknown, p: string): BuildConfiguration | undefined {
   const debugLevel = oneOf(c, v['debugLevel'], DEBUG_LEVELS, `${p}.debugLevel`)
   const defines = strList(c, v, 'defines', p, DEFINE)
   const extraFlags = strList(c, v, 'extraFlags', p)
+  if (Array.isArray(v['extraFlags'])) v['extraFlags'].forEach((flag, i) => {
+    if (typeof flag === 'string' && flag.trim() && !isSafeExtraFlag(flag)) {
+      c.err(`${p}.extraFlags[${i}]`, `Ключ «${flag}» не разрешён. Уберите его из дополнительных ключей GCC.`)
+    }
+  })
   return optimization && debugLevel ? { optimization, debugLevel, defines, extraFlags } : undefined
 }
 
@@ -179,7 +198,7 @@ export function validateProject(raw: unknown): ValidationResult {
       const cfg = config(c, v, `configurations.${k}`)
       if (cfg) configurations[k] = cfg
     }
-    for (const need of ['Debug', 'Release']) if (!(need in cfgRaw)) c.err(`configurations.${need}`, `Конфигурация «${need}» обязательна.`)
+    for (const need of ['Debug', 'Release']) if (!Object.hasOwn(cfgRaw, need)) c.err(`configurations.${need}`, `Конфигурация «${need}» обязательна.`)
   }
 
   let toolchain: ProProject['toolchain'] | undefined

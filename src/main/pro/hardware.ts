@@ -2,11 +2,11 @@
 // БЕЗОПАСНОСТЬ: запись во Flash происходит только по явным командам пользователя: pro:flash (кнопка «Прошить»), pro:erase (confirm=true),
 // pro:debug-load (confirm=true) и запись в память/регистры (confirm=true). Просто запуск отладки устройство не меняет.
 import { BrowserWindow, dialog, ipcMain } from 'electron'
-import { existsSync, readdirSync, statSync } from 'fs'
+import { existsSync } from 'fs'
 import { mkdir, readFile, writeFile } from 'fs/promises'
 import { basename, join } from 'path'
 import { getChip, listChips } from '../../shared/pro/chipdb'
-import { UserError, guard, needRoot } from '../files/ipc'
+import { UserError, guard, openedProject } from '../files/ipc'
 import type { CliResult } from '../cli/types'
 import type { DebugEvent, DebugSession, Probe, ProjectContext } from './interfaces'
 import { app } from 'electron'
@@ -27,7 +27,8 @@ import { locateTool, setToolPath, toolsDir } from './tools/config'
 import type { ProProject } from './project/types'
 import type { ProgrammerKind } from '../../shared/pro/programmers'
 import { proRegistry } from './registry'
-import { parseProjectText } from './project/serialize'
+import { ArmGccBuildProvider } from './build/provider'
+import { parseProjectText, serializeProject } from './project/serialize'
 import { PROJECT_FILE } from './project/types'
 import { formatIssues } from './project/validate'
 
@@ -60,24 +61,18 @@ async function hw<T>(fn: () => Promise<T>): Promise<CliResult<T>> {
 
 // ---------- файл прошивки ----------
 
-/** ELF сборки выбранной конфигурации: build/<конфигурация>/<имя проекта>.elf, иначе единственный .elf в папке. */
-export function findElf(root: string, project: ProProject, configuration: string): string | null {
-  const dir = join(root, 'build', configuration)
-  const exact = join(dir, project.name + '.elf')
-  if (existsSync(exact)) return exact
-  try {
-    const all = readdirSync(dir).filter((f) => /\.elf$/i.test(f)).map((f) => join(dir, f))
-    if (all.length) return all.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0]
-  } catch { /* папки нет */ }
-  return null
+function findElf(ctx: ProjectContext): string | null {
+  const provider = proRegistry.get('build')
+  return provider instanceof ArmGccBuildProvider ? provider.builtElf(ctx) : null
 }
 
 async function context(configuration: unknown): Promise<ProjectContext> {
-  const root = needRoot()
+  const { root, revision } = openedProject()
   const r = await readProjectFor(root)
+  if (openedProject().revision !== revision) throw new UserError('Проект сменился. Повторите действие.')
   if (!r.found) throw new UserError('В папке нет файла avride.project.json.')
   if (!r.ok) throw new UserError(r.error)
-  if (typeof configuration !== 'string' || !r.project.configurations[configuration]) throw new UserError('Не выбрана конфигурация проекта.')
+  if (typeof configuration !== 'string' || !Object.hasOwn(r.project.configurations, configuration)) throw new UserError('Не выбрана конфигурация проекта.')
   return { root, project: r.project, configuration }
 }
 
@@ -108,19 +103,26 @@ export async function flashProject(req: FlashRequest): Promise<FlashOutcome> {
   if (busy) throw new UserError('Уже выполняется другая операция с программатором.')
   if (session) throw new UserError('Идёт отладка: остановите её перед прошивкой.')
   if (swo) throw new UserError('Идёт приём SWO: остановите его перед прошивкой (программатор занят).')
-  const ctx = await context(req.config)
-  const file = findElf(ctx.root, ctx.project, ctx.configuration)
-  if (!file) return { ok: false, error: { kind: 'unknown', title: 'Нет собранной программы', hint: 'Сначала соберите проект кнопкой «Собрать»: файл .elf ещё не создан.' } }
-  const probe = await pickProbe(req.probeId, projectProgrammer(ctx.project))
-  if (!probe) return { ok: false, error: noProbeError(projectProgrammer(ctx.project)) }
-  busy = new AbortController()
+  const { revision } = openedProject()
+  const controller = new AbortController()
+  busy = controller
   try {
-    await programmer.flash(ctx, probe, {
-      file, verify: req.verify !== false, reset: req.reset !== false, speedKhz: req.speedKhz, resetMode: req.resetMode, signal: busy.signal,
+    const ctx = await context(req.config)
+    const missing: FlashOutcome = { ok: false, error: { kind: 'unknown', title: 'Нет собранной программы', hint: 'Соберите открытый проект в выбранной конфигурации и повторите прошивку.' } }
+    if (!findElf(ctx)) return missing
+    const probe = await pickProbe(req.probeId, projectProgrammer(ctx.project))
+    if (!probe) return { ok: false, error: noProbeError(projectProgrammer(ctx.project)) }
+    if (openedProject().revision !== revision) throw new UserError('Проект сменился. Запустите прошивку заново.')
+    const current = await context(req.config)
+    if (openedProject().revision !== revision || serializeProject(current.project) !== serializeProject(ctx.project)) return missing
+    const file = findElf(current)
+    if (!file) return missing
+    await programmer.flash(current, probe, {
+      file, verify: req.verify !== false, reset: req.reset !== false, speedKhz: req.speedKhz, resetMode: req.resetMode, signal: controller.signal,
       onLog: (l) => send('pro:log', l), onPhase: (phase, label, fraction) => send('pro:flash-phase', { phase, label, fraction })
     })
     return { ok: true, summary: programmer.lastSummary ?? { verified: false }, file }
-  } catch (e) { return errOutcome(e) } finally { busy = null }
+  } catch (e) { return errOutcome(e) } finally { if (busy === controller) busy = null }
 }
 
 export async function eraseChip(req: FlashRequest): Promise<FlashOutcome> {
@@ -143,7 +145,7 @@ async function debugStart(req: FlashRequest & { stopAtMain?: boolean }): Promise
   if (busy || session) throw new UserError('Отладка уже запущена или идёт другая операция.')
   if (swo) throw new UserError('Идёт приём SWO: остановите его перед запуском отладки (программатор занят).')
   const ctx = await context(req.config)
-  const elf = findElf(ctx.root, ctx.project, ctx.configuration)
+  const elf = findElf(ctx)
   if (!elf) return { ok: false, error: { kind: 'unknown', title: 'Нет собранной программы', hint: 'Соберите проект в конфигурации Debug (кнопка «Собрать»): для отладки нужен .elf.' } }
   const probe = await pickProbe(req.probeId, projectProgrammer(ctx.project))
   if (!probe) return { ok: false, error: noProbeError(projectProgrammer(ctx.project)) }
@@ -393,7 +395,7 @@ export function registerHardwareIpc(): void {
   ipcMain.handle('pro:svd-field', (_e, reg: unknown, off: unknown, width: unknown) => hw(async () => fieldValue(int(reg, 'значение'), { bitOffset: int(off, 'бит', 0, 31), bitWidth: int(width, 'ширина', 1, 32) })))
   ipcMain.handle('pro:target-info', (_e, config: unknown) => hw(async () => {
     const ctx = await context(config)
-    return { openocdTarget: pickTarget(ctx.project), chip: ctx.project.target.chip, elf: findElf(ctx.root, ctx.project, ctx.configuration), programmer: projectProgrammer(ctx.project), sysclkHz: ctx.project.target.clock?.sysclkHz ?? null }
+    return { openocdTarget: pickTarget(ctx.project), chip: ctx.project.target.chip, elf: findElf(ctx), programmer: projectProgrammer(ctx.project), sysclkHz: ctx.project.target.clock?.sysclkHz ?? null }
   }))
 }
 

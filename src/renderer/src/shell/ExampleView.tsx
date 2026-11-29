@@ -49,7 +49,10 @@ export default function ExampleView(): ReactNode {
       if (!live) return
       if (r.ok) { setP(r.data); setFile(pickMainFile(r.data.files)) } else setErr(r.error)
     })
-    return () => { live = false }
+    return () => {
+      live = false
+      void window.api.examples.releasePreview(id)
+    }
   }, [id])
 
   if (!sel) return <div className="ex-preview"><div className="ex-pre-wait dim">Выберите пример в списке слева.</div></div>

@@ -164,7 +164,10 @@ export function parseProject(text: string): ParseResult {
   }
   if (raw.wizard !== undefined) {
     const w = parseWizardSpec(raw.wizard, platform)
-    if (w) project.wizard = w
+    if (w) {
+      project.wizard = w
+      if (typeof raw.wizardRevision === 'string' && /^[a-f0-9]{16}$/.test(raw.wizardRevision)) project.wizardRevision = raw.wizardRevision
+    }
     else notes.push('Ответы мастера в ui.json повреждены — мастер начнётся заново')
   }
   return migratedFrom !== undefined ? { ok: true, project, migratedFrom, notes } : { ok: true, project, notes }

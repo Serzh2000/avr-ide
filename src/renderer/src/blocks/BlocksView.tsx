@@ -6,9 +6,11 @@ import * as Blockly from 'blockly'
 import './blocks.css'
 import { BLOCKS_FILE, SAMPLES, STARTER, TOOLBOX, boardForFqbn, generateSketch, registerBlocks, setBlocksBoard, BOARDS } from './core/index'
 import type { GenResult } from './core/index'
-import { useProject } from '../shell/project'
+import { queueFileWrite, registerBlocksDraft, useProject } from '../shell/project'
 import { useUi } from '../shell/ui'
 import { writeSketchFileSynced } from '../shell/host'
+import { baseName } from '../shell/problems'
+import { createBlocksSaveQueue, saveBlocksSketch } from './save'
 import { Button, Select } from '../shell/kit'
 import { Icon } from '../shell/icons'
 
@@ -22,7 +24,7 @@ export function isTrivialSketch(code: string): boolean {
 }
 
 interface Saved { version: 1; workspace: unknown; off?: boolean }
-type Phase = { kind: 'loading' } | { kind: 'ask' } | { kind: 'off'; saved: Saved } | { kind: 'ready'; workspace: unknown; fresh: boolean }
+type Phase = { kind: 'loading' } | { kind: 'ask' } | { kind: 'off'; saved: Saved } | { kind: 'ready'; workspace: unknown; initialEditRevision?: number }
 
 function cssVar(name: string, fallback: string): string {
   const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
@@ -52,17 +54,42 @@ function makeTheme(dark: boolean): Blockly.Theme {
 export default function BlocksView(): ReactNode {
   const root = useProject((s) => s.root)
   const mainFile = useProject((s) => s.mainFile)
-  const mainCode = useProject((s) => (s.mainFile ? s.docs[s.mainFile]?.content ?? null : null))
+  const mainDoc = useProject((s) => (s.mainFile ? s.docs[s.mainFile] : undefined))
+  const hasMainCode = !!mainDoc
   const fqbn = useUi((s) => s.fqbn)
   const theme = useUi((s) => s.settings.theme)
   const board = boardForFqbn(fqbn)
+  const boardRef = useRef(board)
+  boardRef.current = board
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' })
   const [result, setResult] = useState<GenResult | null>(null)
   const host = useRef<HTMLDivElement>(null)
-  const ws = useRef<Blockly.WorkspaceSvg | null>(null)
   const lastWritten = useRef<string | null>(null)
+  const actions = useRef<{ generate: () => void; boardChanged: () => void; turnOff: () => Promise<void> } | null>(null)
   /** Состояние рабочей области при пересоздании (смена темы): правки не теряются. */
   const snapshot = useRef<{ phase: Phase; json: unknown } | null>(null)
+  const disk = useMemo(() => ({ json: null as string | null }), [root])
+  const writes = useMemo(() => createBlocksSaveQueue(async ({ json, sketch }) => {
+    if (!root || !mainFile) return false
+    const p = useProject.getState()
+    if (p.root !== root || p.mainFile !== mainFile) return false
+    const blocksDoc = p.docs[pathIn(root, BLOCKS_FILE)]
+    if (blocksDoc && blocksDoc.content !== blocksDoc.saved && blocksDoc.content !== json) {
+      useUi.getState().notify('Сначала сохраните или отмените правки blocks.json в редакторе.', { kind: 'error' })
+      return false
+    }
+    if (!await writeSketchFileSynced(root, BLOCKS_FILE, json, disk.json)) return false
+    disk.json = json
+    if (!sketch) return true
+    return queueFileWrite(mainFile, async () => {
+      const current = useProject.getState()
+      if (current.root !== root || current.mainFile !== mainFile) return false
+      const saved = await saveBlocksSketch(sketch, current.docs[mainFile], async (code, previous) =>
+        !!await writeSketchFileSynced(root, baseName(mainFile), code, previous))
+      if (saved) lastWritten.current = sketch.code
+      return saved !== false
+    })
+  }), [root, mainFile, disk])
 
   // Загрузка blocks.json при открытии проекта
   useEffect(() => {
@@ -70,46 +97,30 @@ export default function BlocksView(): ReactNode {
     setPhase({ kind: 'loading' })
     setResult(null)
     lastWritten.current = null
-    if (!root) return
+    if (!root || !mainFile || !hasMainCode) return
     void (async () => {
       const r = await window.api.fs.read(pathIn(root, BLOCKS_FILE))
-      if (!alive) return
+      const p = useProject.getState()
+      const doc = p.docs[mainFile]
+      if (!alive || p.root !== root || p.mainFile !== mainFile || !doc) return
       let saved: Saved | null = null
       if (r.ok) {
+        disk.json = r.data.content
         try { saved = JSON.parse(r.data.content) as Saved } catch { saved = null }
       }
       if (saved?.off) setPhase({ kind: 'off', saved })
-      else if (saved) setPhase({ kind: 'ready', workspace: saved.workspace, fresh: false })
-      else if (isTrivialSketch(useProject.getState().mainFile ? useProject.getState().docs[useProject.getState().mainFile!]?.content ?? '' : '')) setPhase({ kind: 'ready', workspace: STARTER, fresh: true })
+      else if (saved) setPhase({ kind: 'ready', workspace: saved.workspace })
+      else if (isTrivialSketch(doc.content)) setPhase({ kind: 'ready', workspace: STARTER, initialEditRevision: doc.editRevision })
       else setPhase({ kind: 'ask' })
     })()
     return () => { alive = false }
-  }, [root])
-
-  /** Записать скетч и blocks.json по текущей рабочей области. */
-  const apply = (w: Blockly.Workspace, write: boolean): void => {
-    setBlocksBoard(board)
-    const r = generateSketch(w)
-    setResult(r)
-    if (!write || !root) return
-    const p = useProject.getState()
-    if (p.root !== root || !p.mainFile) return
-    if (p.docs[p.mainFile]?.content !== r.code) {
-      p.setContent(p.mainFile, r.code)
-      void p.saveFile(p.mainFile)
-    }
-    lastWritten.current = r.code
-    const json = JSON.stringify({ version: 1, workspace: Blockly.serialization.workspaces.save(w) } satisfies Saved, null, 2) + '\n'
-    void writeSketchFileSynced(root, BLOCKS_FILE, json)
-  }
+  }, [root, mainFile, hasMainCode, disk])
 
   // Рабочая область Blockly
-  const workspaceJson = phase.kind === 'ready' ? phase.workspace : null
-  const fresh = phase.kind === 'ready' && phase.fresh
   useEffect(() => {
-    if (phase.kind !== 'ready' || !host.current) return
+    if (!root || !mainFile || phase.kind !== 'ready' || !host.current) return
     registerBlocks()
-    setBlocksBoard(board)
+    setBlocksBoard(boardRef.current)
     const w = Blockly.inject(host.current, {
       toolbox: TOOLBOX,
       renderer: 'zelos',
@@ -121,92 +132,163 @@ export default function BlocksView(): ReactNode {
       move: { scrollbars: true, drag: true, wheel: false },
       sounds: false
     })
-    ws.current = w
     // для автотестов: доступ к рабочей области
     ;(window as unknown as { __blocksWs?: Blockly.WorkspaceSvg }).__blocksWs = w
     const again = snapshot.current?.phase === phase
+    // При загрузке Blockly ставит события в очередь до следующего кадра.
+    Blockly.Events.disable()
     try {
-      Blockly.serialization.workspaces.load((again ? snapshot.current!.json : workspaceJson) as Record<string, unknown>, w)
-    } catch (e) {
-      useUi.getState().notify('Не удалось прочитать blocks.json: ' + (e as Error).message, { kind: 'error' })
-      Blockly.serialization.workspaces.load(STARTER, w)
-    }
-    // Обязательные «при запуске» и «повторять всегда»
-    for (const type of ['arduino_setup', 'arduino_loop']) {
-      if (!w.getTopBlocks(false).some((b) => b.type === type)) {
-        const b = w.newBlock(type)
-        b.initSvg()
-        b.render()
-        b.moveBy(40, type === 'arduino_setup' ? 40 : 220)
+      try {
+        Blockly.serialization.workspaces.load((again ? snapshot.current!.json : phase.workspace) as Record<string, unknown>, w)
+      } catch (e) {
+        useUi.getState().notify('Не удалось прочитать blocks.json: ' + (e as Error).message, { kind: 'error' })
+        Blockly.serialization.workspaces.load(STARTER, w)
       }
+      // Обязательные «при запуске» и «повторять всегда»
+      for (const type of ['arduino_setup', 'arduino_loop']) {
+        if (!w.getTopBlocks(false).some((b) => b.type === type)) {
+          const b = w.newBlock(type)
+          b.initSvg()
+          b.render()
+          b.moveBy(40, type === 'arduino_setup' ? 40 : 220)
+        }
+      }
+      for (const block of w.getTopBlocks(false)) Blockly.Events.disableOrphans(new Blockly.Events.BlockCreate(block))
+    } finally {
+      Blockly.Events.enable()
     }
     w.addChangeListener(Blockly.Events.disableOrphans)
-    // Новая программа сразу пишет скетч; сохранённая — только сравнивается с ним (ручные правки не затираются молча)
-    apply(w, fresh && !again)
-    if (!fresh && !again) lastWritten.current = generateSketch(w).code
+    let generatedFor = boardRef.current
+    const generate = (): GenResult => {
+      generatedFor = boardRef.current
+      setBlocksBoard(boardRef.current)
+      const r = generateSketch(w)
+      setResult(r)
+      return r
+    }
+    const workspace = (): unknown => Blockly.serialization.workspaces.save(w)
+    let observed = JSON.stringify(workspace())
     let timer: ReturnType<typeof setTimeout> | null = null
-    // События загрузки Blockly приходят следующим тиком — их пропускаем, чтобы не переписать скетч при открытии
-    let armed = false
-    const arm = setTimeout(() => { armed = true }, 0)
-    // Скетч пишется, только если сами блоки изменились (служебные события Blockly после загрузки — не правка)
-    let saved = JSON.stringify(Blockly.serialization.workspaces.save(w))
+    let off = false
+    let changingMode = false
+    let disposed = false
+    let stagedEditRevision: number | undefined
+    const capture = (force = false, editRevision = useProject.getState().docs[mainFile]?.editRevision): void => {
+      const json = workspace()
+      const current = JSON.stringify(json)
+      if (!force && current === observed) return
+      const saved: Saved = { version: 1, workspace: json, ...(off ? { off: true } : {}) }
+      stagedEditRevision = off ? undefined : editRevision
+      const code = off ? null : generate().code
+      const sketch = code !== null && editRevision !== undefined ? { code, editRevision } : null
+      writes.stage({ json: JSON.stringify(saved, null, 2) + '\n', sketch })
+      observed = current
+    }
+    const flush = async (): Promise<boolean> => {
+      if (timer !== null) clearTimeout(timer)
+      timer = null
+      try {
+        do {
+          capture()
+          if (!await writes.flush()) return false
+        } while (!disposed && (writes.hasDirty() || JSON.stringify(workspace()) !== observed))
+        return true
+      } catch (e) {
+        useUi.getState().notify(`Не удалось сохранить блоки: ${(e as Error).message}`, { kind: 'error' })
+        return false
+      }
+    }
+    const apply = (): void => { capture(true); void flush() }
+    const unregister = registerBlocksDraft({ flush, hasDirty: () => writes.hasDirty() || JSON.stringify(workspace()) !== observed })
+    actions.current = {
+      generate: apply,
+      boardChanged: () => {
+        const p = useProject.getState()
+        if (off || generatedFor === boardRef.current || p.root !== root) return
+        const doc = p.docs[mainFile]
+        if (doc && ((writes.hasDirty() && stagedEditRevision === doc.editRevision) || doc.content === lastWritten.current)) apply()
+        else generate()
+      },
+      turnOff: async () => {
+        if (changingMode || useProject.getState().root !== root) return
+        changingMode = true
+        off = true
+        capture(true)
+        if (await flush() && !disposed && useProject.getState().root === root) {
+          setPhase({ kind: 'off', saved: { version: 1, workspace: workspace(), off: true } })
+          const file = useProject.getState().mainFile
+          if (file) void useProject.getState().openFile(file)
+        } else if (!disposed) {
+          off = false
+          const saved: Saved = { version: 1, workspace: workspace() }
+          writes.stage({ json: JSON.stringify(saved, null, 2) + '\n', sketch: null })
+        }
+        changingMode = false
+      }
+    }
+    // Новая схема сразу пишет скетч. Сохранённая сначала только сравнивается с кодом.
+    if (!again && phase.initialEditRevision !== undefined) {
+      capture(true, phase.initialEditRevision)
+      void flush()
+    } else {
+      const current = generate()
+      if (!again) lastWritten.current = current.code
+      if (writes.hasDirty()) void flush()
+    }
     w.addChangeListener((e) => {
-      if (!armed || e.isUiEvent || e.type === Blockly.Events.FINISHED_LOADING) return
-      if (timer) clearTimeout(timer)
-      timer = setTimeout(() => {
-        timer = null
-        const now = JSON.stringify(Blockly.serialization.workspaces.save(w))
-        const changed = now !== saved
-        saved = now
-        apply(w, changed)
-      }, 250)
+      if (e.isUiEvent || e.type === Blockly.Events.FINISHED_LOADING) return
+      capture()
+      if (timer !== null) clearTimeout(timer)
+      timer = setTimeout(() => { void flush() }, 250)
     })
     const ro = new ResizeObserver(() => Blockly.svgResize(w))
     ro.observe(host.current)
     return () => {
-      if (timer) {
-        clearTimeout(timer)
-        if (JSON.stringify(Blockly.serialization.workspaces.save(w)) !== saved) apply(w, true)
-      }
-      clearTimeout(arm)
-      snapshot.current = { phase, json: Blockly.serialization.workspaces.save(w) }
+      if (timer !== null) clearTimeout(timer)
+      if (useProject.getState().root === root) capture()
+      snapshot.current = { phase, json: workspace() }
+      disposed = true
+      unregister()
       ro.disconnect()
       w.dispose()
-      ws.current = null
+      actions.current = null
     }
     // рабочая область пересоздаётся при смене проекта, темы или загрузке
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, theme])
+  }, [root, mainFile, phase, theme, writes])
 
   // Смена платы: другие пины по умолчанию, скорость порта, библиотека сервопривода
   useEffect(() => {
-    // скетч переписывается, только если его не правили вручную
-    if (ws.current) apply(ws.current, lastWritten.current !== null && useProject.getState().docs[useProject.getState().mainFile ?? '']?.content === lastWritten.current)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    actions.current?.boardChanged()
   }, [board])
 
-  const manual = phase.kind === 'ready' && !!result && mainCode !== null && lastWritten.current !== null && mainCode !== lastWritten.current && mainCode !== result.code
+  const manual = phase.kind === 'ready' && result && mainDoc &&
+    (lastWritten.current !== null || mainDoc.editRevision !== phase.initialEditRevision) &&
+    mainDoc.content !== lastWritten.current && mainDoc.content !== result.code
+  const start = (workspace: unknown, editRevision: number): void => {
+    setPhase({ kind: 'ready', workspace, initialEditRevision: editRevision })
+  }
   const startFromBlocks = async (): Promise<void> => {
-    if (!root) return
-    const code = mainCode ?? ''
-    if (code.trim() && !(await writeSketchFileSynced(root, BACKUP, code))) return
-    setPhase({ kind: 'ready', workspace: STARTER, fresh: true })
+    if (!root || !mainFile) return
+    const doc = useProject.getState().docs[mainFile]
+    if (doc?.editRevision === undefined) return
+    const code = doc.content
+    if (code.trim()) {
+      const previous = await window.api.fs.read(pathIn(root, BACKUP))
+      if (!(await writeSketchFileSynced(root, BACKUP, code, previous.ok ? previous.data.content : null))) return
+    }
+    if (useProject.getState().root !== root) return
+    start(STARTER, doc.editRevision)
     useUi.getState().notify(`Прежний код сохранён в файл ${BACKUP}.`, { kind: 'info' })
   }
-  const turnOff = async (): Promise<void> => {
-    if (!root || !ws.current) return
-    const saved: Saved = { version: 1, workspace: Blockly.serialization.workspaces.save(ws.current), off: true }
-    if (!(await writeSketchFileSynced(root, BLOCKS_FILE, JSON.stringify(saved, null, 2) + '\n'))) return
-    setPhase({ kind: 'off', saved })
-    if (mainFile) void useProject.getState().openFile(mainFile)
-  }
   const turnOn = (saved: Saved): void => {
-    setPhase({ kind: 'ready', workspace: saved.workspace, fresh: true })
+    const doc = mainFile ? useProject.getState().docs[mainFile] : undefined
+    if (doc?.editRevision !== undefined) start(saved.workspace, doc.editRevision)
   }
 
   const code = useMemo(() => result?.code ?? '', [result])
 
-  if (!root) return <div className="blk blk-msg"><p>Откройте или создайте скетч, чтобы собирать программу из блоков.</p></div>
+  if (!root || !mainFile) return <div className="blk blk-msg"><p>Откройте или создайте скетч, чтобы собирать программу из блоков.</p></div>
   if (phase.kind === 'loading') return <div className="blk blk-msg" aria-busy="true"><p role="status">Загружаем блоки…</p></div>
   if (phase.kind === 'ask') {
     return (
@@ -240,20 +322,21 @@ export default function BlocksView(): ReactNode {
         <Select className="blk-sample" aria-label="Открыть пример" data-testid="blocks-sample" value="" onChange={(e) => {
           const s = SAMPLES[e.target.value]
           if (!s || !window.confirm(`Открыть пример «${s.title}»? Текущие блоки заменятся.`)) return
-          setPhase({ kind: 'ready', workspace: s.json, fresh: true })
+          const doc = useProject.getState().docs[mainFile]
+          if (doc?.editRevision !== undefined) start(s.json, doc.editRevision)
         }}>
           <option value="">Пример…</option>
           {Object.entries(SAMPLES).map(([id, s]) => <option key={id} value={id}>{s.title}</option>)}
         </Select>
         <span className="blk-spacer" />
         {result && result.loose > 0 && <span className="blk-warn" data-testid="blocks-loose">Серые блоки не подключены к программе и не попадут в код</span>}
-        <Button data-testid="blocks-off-btn" onClick={() => void turnOff()} title="Дальше писать скетч кодом; блоки сохранятся">Перейти на код</Button>
+        <Button data-testid="blocks-off-btn" onClick={() => void actions.current?.turnOff()} title="Дальше писать скетч кодом; блоки сохранятся">Перейти на код</Button>
       </div>
       {manual && (
         <div className="blk-banner" role="status" data-testid="blocks-manual">
           Код скетча изменили вручную. При следующем изменении блоков он заменится программой из блоков.
-          <Button onClick={() => ws.current && apply(ws.current, true)}>Вернуть код из блоков</Button>
-          <Button onClick={() => void turnOff()}>Оставить код и выключить блоки</Button>
+          <Button onClick={() => actions.current?.generate()}>Вернуть код из блоков</Button>
+          <Button onClick={() => void actions.current?.turnOff()}>Оставить код и выключить блоки</Button>
         </div>
       )}
       <div className="blk-main">

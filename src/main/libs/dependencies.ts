@@ -104,8 +104,8 @@ const nameKey = (name: string): string => name.toLowerCase()
 const compatible = (lib: DependencyLibrary, arch: string): boolean =>
   lib.architectures.some((a) => a === '*' || a.toLowerCase() === arch.toLowerCase())
 const versions = new Intl.Collator('en', { numeric: true })
-const compareVersion = (a: string, b: string): number =>
-  Number(b.includes('-')) - Number(a.includes('-')) || versions.compare(a, b)
+export const compareLibraryVersions = (a: string, b: string): number =>
+  Number(!!a) - Number(!!b) || Number(b.includes('-')) - Number(a.includes('-')) || versions.compare(a, b)
 
 export function resolveDependencyPlan(input: {
   headers: string[]; availableHeaders: ReadonlySet<string>; installed: ReadonlyMap<string, string>
@@ -134,7 +134,7 @@ export function resolveDependencyPlan(input: {
     }
     if (!index) { plan.needsIndex = true; continue }
     const match = active.filter((l) => nameKey(l.name) === key && (!dep.version || l.version === dep.version))
-      .sort((a, b) => compareVersion(b.version, a.version))[0]
+      .sort((a, b) => compareLibraryVersions(b.version, a.version))[0]
     if (match) selected.set(key, { name: match.name, version: match.version })
     else if (partial) plan.needsIndex = true
     else plan.conflicts.push(`${dependencyArgument(dep)}: нет совместимой версии в реестре Arduino.`)
@@ -157,7 +157,7 @@ export function resolveDependencyPlan(input: {
       if (l.name !== primary && !l.providesIncludes?.includes(header)) continue
       const key = nameKey(l.name)
       const prev = candidates.get(key)
-      if (isLibName(l.name) && !l.name.includes('@') && (!prev || compareVersion(l.version, prev.version) > 0)) candidates.set(key, l)
+      if (isLibName(l.name) && !l.name.includes('@') && (!prev || compareLibraryVersions(l.version, prev.version) > 0)) candidates.set(key, l)
     }
     let matches = [...candidates.entries()]
     // Основная библиотека заголовка (если совместима) — без вопроса, даже если его объявляют и другие

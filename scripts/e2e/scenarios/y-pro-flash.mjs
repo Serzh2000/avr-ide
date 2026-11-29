@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, assertEq, assertIncludes, openWorkspaceTool, advanceFlashWizard } from '../lib/kit.mjs'
 import { sleep } from '../lib/cdp.mjs'
+import { buildFakeProgram, fakeArmTools } from '../fakes/arm-tools.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FAKES = resolve(HERE, '..', 'fakes')
@@ -49,13 +50,14 @@ export default {
     'FlashTest/build/Debug/FlashTest.elf': 'FAKE ELF (имитация, не исполняемый файл)'
   },
   projects: ['FlashTest'],
-  env: {
+  get env() { return {
+    AVRIDE_PRO_GCC: fakeArmTools(WORK),
     AVRIDE_PRO_OPENOCD: join(FAKES, 'fake-openocd.mjs'),
     AVRIDE_PRO_GDB: join(FAKES, 'fake-gdb.mjs'),
     AVRIDE_PRO_PROBES: JSON.stringify([{ id: '066DFF485054877267163321', kind: 'stlink', name: 'ST-Link V2-1', serial: '066DFF485054877267163321', driver: 'ok', vcp: true }]),
     AVRIDE_FAKE_LOG: LOG,
     AVRIDE_FAKE_MODE_FILE: MODE
-  },
+  } },
   async run({ page, app }) {
     const state = () => page.eval(`document.querySelector('[data-testid=dbg-state]')?.getAttribute('data-state')`)
     const waitState = (s) => page.waitFor(`document.querySelector('[data-testid=dbg-state]')?.getAttribute('data-state') === '${s}'`, { timeout: 15000, what: 'состояние отладки ' + s })
@@ -65,6 +67,8 @@ export default {
     await page.click({ sel: '[data-testid=start-recent]', text: 'FlashTest' })
     await page.waitExists('[data-testid=header][data-mode=pro]', { timeout: 40000, what: 'шапка Pro' })
     await page.waitFor(`/ST-Link V2-1/.test(document.querySelector('[data-testid=pro-probe]')?.innerText ?? '')`, { what: 'ST-Link в шапке' })
+    assertEq(await page.eval(`window.api.pro.targetInfo('Debug').then((r) => r.ok ? r.data.elf : r.error)`), null, 'готовый ELF из папки не разрешает прошивку')
+    await buildFakeProgram(page)
     await page.waitFor(`document.querySelector('[data-testid=pro-flash]').getAttribute('aria-disabled') === 'false'`, { what: 'кнопка «Прошить» доступна' })
     assertEq(await page.eval(`document.querySelector('[data-testid=pro-debug]').getAttribute('aria-disabled')`), 'false', '«Отладка» доступна')
     await page.waitFor(`/Прошейте плату/.test(document.querySelector('[data-testid=pro-next-step]')?.innerText ?? '')`, { what: '«Дальше: прошейте плату»' })

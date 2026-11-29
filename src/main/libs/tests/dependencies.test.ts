@@ -123,7 +123,7 @@ test('основная библиотека заголовка ставится 
 })
 
 test('старая AsyncTCP (папка AsyncTCP) не заменяет актуальную: план ставит Async TCP, сборка закрепляет её', async () => {
-  const { findShadowedLibraries, pinArgs } = await import('../shadowing')
+  const { duplicateLibraryNames, findShadowedLibraries, pinArgs } = await import('../shadowing')
   const work = await mkdtemp(join(tmpdir(), 'avride-shadow-test-'))
   try {
     const root = join(work, 'Web')
@@ -152,6 +152,16 @@ test('старая AsyncTCP (папка AsyncTCP) не заменяет акту
     assert.deepEqual(shadowed[0].others.map((o) => o.version), ['1.1.4'])
     assert.deepEqual(pinArgs(shadowed), ['--library', join(libs, 'Async_TCP')])
     assert.ok(!(await planProjectDependencies(root, 'esp32:esp32:esp32', user, data)).install.some((d) => d.name === 'Async TCP'))
+    await put(join(libs, 'A_Older', 'library.properties'), 'name=Async TCP\nversion=1.2.0\narchitectures=esp32\n')
+    await put(join(libs, 'A_Older', 'src', 'AsyncTCP.h'), '')
+    await put(join(libs, 'Z_AnotherArch', 'library.properties'), 'name=Async TCP\nversion=9.0.0\narchitectures=esp8266\n')
+    await put(join(libs, 'Z_AnotherArch', 'src', 'AsyncTCP.h'), '')
+    assert.deepEqual(await duplicateLibraryNames(libs), ['async tcp'])
+    assert.equal((await findShadowedLibraries(libs, { arch: 'esp32' }))[0].preferred.version, '3.6.1')
+    const declared = [{ name: 'Async TCP', version: '1.2.0' }]
+    assert.equal((await findShadowedLibraries(libs, { arch: 'esp32', declared }))[0].preferred.version, '1.2.0')
+    await put(join(root, 'avr-ide-libraries.json'), '{"libraries":["Async TCP@1.2.0"]}')
+    assert.deepEqual((await planProjectDependencies(root, 'esp32:esp32:esp32', user, data)).conflicts, [])
   } finally {
     await rm(work, { recursive: true, force: true })
   }

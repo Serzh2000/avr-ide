@@ -5,6 +5,7 @@ import { homedir } from 'os'
 import { basename, dirname, join, relative, sep } from 'path'
 import { extractIncludes, parseHeader } from './parse-header'
 import type { LibExample, LibSymbol, ProjectLibrary } from './types'
+import { compareLibraryVersions, type DependencyRequest } from './dependencies'
 
 export const LIMITS = {
   /** Сколько заголовков одной библиотеки разбираем. */
@@ -198,16 +199,22 @@ export function buildCatalog(roots: Roots, platformFilter: Set<string> | null): 
   return { signature: sigParts.join('|'), entries }
 }
 
-export function libraryAvailability(roots: Roots, fqbn: string, includes: string[]): { availableHeaders: Set<string>; installed: Map<string, string> } {
+export function libraryAvailability(roots: Roots, fqbn: string, includes: string[], declared: DependencyRequest[] = []): { availableHeaders: Set<string>; installed: Map<string, string> } {
   const p = fqbnPlatform(fqbn)
   // Для проверки после установки нужен свежий снимок; кэш подсказок живёт две секунды.
-  const entries = buildCatalog(roots, p ? new Set([p.key]) : null).entries
+  const entries = buildCatalog(roots, p ? new Set([p.key]) : null).entries.filter((e) => archOk(e, p?.arch ?? null))
   const availableHeaders = new Set(includes.filter((header) => entries.some((entry) => {
-    if (!archOk(entry, p?.arch ?? null)) return false
     try { return statSync(join(entry.includeRoot, header)).isFile() } catch { return false }
   })))
   const installed = new Map<string, string>()
-  for (const e of entries) if (!installed.has(e.name.toLowerCase())) installed.set(e.name.toLowerCase(), e.version ?? '')
+  const requested = new Map(declared.map((d) => [d.name.toLowerCase(), d.version]))
+  for (const e of entries) {
+    const key = e.name.toLowerCase()
+    const version = e.version ?? ''
+    const current = installed.get(key)
+    if (current === undefined || (current !== requested.get(key)
+      && (version === requested.get(key) || compareLibraryVersions(version, current) > 0))) installed.set(key, version)
+  }
   return { availableHeaders, installed }
 }
 

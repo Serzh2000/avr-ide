@@ -260,7 +260,7 @@ export function parseWizardSpec(raw: unknown, platform: Platform): WizardSpec | 
   const d = defaultWizardSpec(platform)
   const w = (r.wifi && typeof r.wifi === 'object' ? r.wifi : {}) as Record<string, unknown>
   const items: WizItem[] = []
-  for (const x of Array.isArray(r.items) ? r.items.slice(0, 24) : []) {
+  for (const x of Array.isArray(r.items) ? r.items : []) {
     if (!x || typeof x !== 'object') continue
     const it = x as Record<string, unknown>
     const kind = KINDS.find((k) => k === it.kind)

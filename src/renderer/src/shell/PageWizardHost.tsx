@@ -6,8 +6,10 @@ import PageWizard from '../webdesign/PageWizard'
 import { buildFromWizard } from '../webdesign/core/wizard'
 import type { WizTarget, WizardSpec } from '../webdesign/core/wizard'
 import { webPlatformFor } from '../webdesign/core/targets'
+import { parseProject as parseWeb, serializeProject as serializeWeb } from '../webdesign/core/serialize'
+import { wizardRevision } from '../webdesign/core/wizardRevision'
 import { useWebDesigner } from '../webdesign/store'
-import { buildUiFromWizard } from '../uibuilder/core/index'
+import { buildUiFromWizard, parseProject as parseUi, serializeProject as serializeUi } from '../uibuilder/core/index'
 import { useUiBuilder } from '../uibuilder/store'
 import { EspuiWizardPreview } from '../uibuilder/ui/WizardPreview'
 import { parseSketch } from '../uibuilder/sketch/parse'
@@ -16,9 +18,20 @@ import { usePageWizard, existingPage } from './pageWizard'
 import { usePageLink, requestConnect } from './pageLink'
 import { useProject } from './project'
 import { useUi } from './ui'
+import { confirmDialog } from './dialogs'
 
 const kindOf = (t: WizTarget): PageKind => (t === 'web' ? 'web' : 'ui')
 const targetOf = (k: PageKind): WizTarget => (k === 'web' ? 'web' : 'espui')
+
+const webRevision = (project: ReturnType<typeof buildFromWizard>): string => {
+  const normalized = parseWeb(serializeWeb(project))
+  return wizardRevision(normalized.ok ? normalized.project : project)
+}
+
+const uiRevision = (project: ReturnType<typeof buildUiFromWizard>): string => {
+  const normalized = parseUi(serializeUi(project))
+  return wizardRevision(normalized.ok ? normalized.project : project)
+}
 
 export default function PageWizardHost(): ReactNode {
   const open = usePageWizard((s) => s.open)
@@ -50,15 +63,46 @@ function Inner({ prefer }: { prefer: PageKind | null }): ReactNode {
   const defaultTarget: WizTarget = startKind ? targetOf(startKind) : espuiOk ? 'espui' : 'web'
 
   const platformFor = (t: WizTarget): 'esp32' | 'esp8266' | 'pico-w' => (t === 'espui' ? espuiPlatform : webPlatform ?? webProject.platform)
-  const manual = (t: WizTarget): boolean => t === 'espui'
-    ? !uiProject.wizard && uiProject.tabs.some((tab) => tab.elements.length > 0)
-    : !webProject.wizard && link.web.items > 0
+  const uiManual = useMemo(() => uiProject.wizard
+    ? uiProject.wizardRevision !== uiRevision(uiProject)
+    : uiProject.tabs.some((tab) => tab.elements.length > 0), [uiProject])
+  const webManual = useMemo(() => webProject.wizard
+    ? webProject.wizardRevision !== webRevision(webProject)
+    : link.web.items > 0, [webProject, link.web.items])
+  const manual = (t: WizTarget): boolean => t === 'espui' ? uiManual : webManual
 
-  const finish = (spec: WizardSpec): void => {
+  const finish = async (spec: WizardSpec): Promise<void> => {
     const t = spec.target ?? defaultTarget
     const k = kindOf(t)
-    if (t === 'espui') useUiBuilder.getState().replaceProject(buildUiFromWizard(spec, espuiPlatform))
-    else useWebDesigner.getState().replaceProject(buildFromWizard(spec, platformFor('web')))
+    const opened = usePageWizard.getState().open
+    if (manual(t)) {
+      const answer = await confirmDialog({
+        title: 'Заменить страницу?',
+        message: 'Мастер соберёт страницу заново. Добавленные вручную вкладки, блоки и другие правки этой страницы пропадут.',
+        buttons: [
+          { id: 'cancel', label: 'Отмена' },
+          { id: 'replace', label: 'Заменить страницу', kind: 'danger' }
+        ]
+      })
+      if (answer !== 'replace') return
+    }
+    if (opened !== usePageWizard.getState().open || root !== useProject.getState().root) return
+    if (t === 'espui') {
+      if (uiProject !== useUiBuilder.getState().project) return
+      const p = buildUiFromWizard(spec, espuiPlatform)
+      p.wizardRevision = uiRevision(p)
+      useUiBuilder.getState().replaceProject(p)
+    } else {
+      if (webProject !== useWebDesigner.getState().project) return
+      const p = buildFromWizard(spec, platformFor('web'))
+      const normalized = parseWeb(serializeWeb(p))
+      if (!normalized.ok) {
+        useUi.getState().notify(`Не удалось сохранить страницу: ${normalized.error}.`, { kind: 'error' })
+        return
+      }
+      p.wizardRevision = wizardRevision(normalized.project)
+      useWebDesigner.getState().replaceProject(p)
+    }
     close()
     if (t === 'web') useWebDesigner.getState().setView('design')
     else useUiBuilder.getState().setView('design')

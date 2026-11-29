@@ -1,8 +1,35 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import * as wd from '../core/index'
+import * as ui from '../../uibuilder/core/index'
+import { wizardRevision } from '../core/wizardRevision'
 
 const PLATFORMS: wd.Platform[] = ['esp32', 'esp8266', 'pico-w']
+
+test('мастер: оба конструктора читают все 25 сохранённых элементов', () => {
+  const spec = wd.defaultWizardSpec('esp32')
+  spec.items = Array.from({ length: 25 }, (_, i) => ({
+    id: `sensor${i}`, kind: 'sensor', label: `Датчик ${i + 1}`, link: { kind: 'var', name: `sensor${i}`, existing: false }
+  }))
+  const web = wd.parseProject(wd.serializeProject(wd.buildFromWizard(spec, 'esp32')))
+  const panel = ui.parseProject(ui.serializeProject(ui.buildUiFromWizard(spec, 'esp32')))
+  assert.ok(web.ok && panel.ok)
+  assert.equal(web.project.wizard?.items[24]?.label, 'Датчик 25')
+  assert.equal(panel.project.wizard?.items[24]?.label, 'Датчик 25')
+  assert.equal(panel.project.tabs[0].elements.length, 25)
+})
+
+test('мастер: отпечаток сохраняется при чтении проекта и меняется после ручной правки', () => {
+  const spec = starter('esp32', 'light')
+  const created = wd.parseProject(wd.serializeProject(wd.buildFromWizard(spec, 'esp32')))
+  assert.ok(created.ok)
+  created.project.wizardRevision = wizardRevision(created.project)
+  const reopened = wd.parseProject(wd.serializeProject(created.project))
+  assert.ok(reopened.ok)
+  assert.equal(wizardRevision(reopened.project), reopened.project.wizardRevision)
+  reopened.project.pages.push({ id: 'extra', title: 'Другая страница' })
+  assert.notEqual(wizardRevision(reopened.project), reopened.project.wizardRevision)
+})
 
 function starter(platform: wd.Platform, id: string): wd.WizardSpec {
   const spec = wd.defaultWizardSpec(platform)

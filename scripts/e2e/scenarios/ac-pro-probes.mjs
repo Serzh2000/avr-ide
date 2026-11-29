@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, assertEq, assertIncludes, openWorkspaceTool, advanceFlashWizard } from '../lib/kit.mjs'
 import { sleep } from '../lib/cdp.mjs'
+import { buildFakeProgram, fakeArmTools } from '../fakes/arm-tools.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FAKES = resolve(HERE, '..', 'fakes')
@@ -46,18 +47,18 @@ export default {
     'ProbeTest/src/main.c': 'int main(void) { return 0; }\n',
     'ProbeTest/include/README.txt': 'x',
     'ProbeTest/linker/STM32F103C8T6_FLASH.ld': '/* ld */',
-    'ProbeTest/startup/startup_stm32f103xb.s': '/* s */',
-    'ProbeTest/build/Debug/ProbeTest.elf': 'FAKE ELF (имитация, не исполняемый файл)'
+    'ProbeTest/startup/startup_stm32f103xb.s': '/* s */'
   },
   projects: ['ProbeTest'],
-  env: {
+  get env() { return {
+    AVRIDE_PRO_GCC: fakeArmTools(WORK),
     AVRIDE_PRO_OPENOCD: join(FAKES, 'fake-openocd.mjs'),
     AVRIDE_PRO_GDB: join(FAKES, 'fake-gdb.mjs'),
     AVRIDE_PRO_PROBES: JSON.stringify(PROBES),
     AVRIDE_PRO_SWO_SAVE_PATH: SAVED,
     AVRIDE_FAKE_LOG: LOG,
     AVRIDE_FAKE_MODE_FILE: MODE
-  },
+  } },
   async run({ page, sketchbook }) {
     const projectFile = () => JSON.parse(readFileSync(join(sketchbook, 'ProbeTest', 'avride.project.json'), 'utf8'))
     const selectKind = async (kind) => {
@@ -70,6 +71,7 @@ export default {
     await page.click({ sel: '[data-testid=start-recent]', text: 'ProbeTest' })
     await page.waitExists('[data-testid=header][data-mode=pro]', { timeout: 40000, what: 'шапка Pro' })
     await page.waitFor(`/не найден/.test(document.querySelector('[data-testid=pro-probe]')?.innerText ?? '') && /ST-Link/.test(document.querySelector('[data-testid=pro-probe]')?.innerText ?? '')`, { what: 'в шапке «ST-Link: не найден»' })
+    await buildFakeProgram(page)
     await openWorkspaceTool(page, 'hw')
     await page.waitExists('[data-testid=hw-panel]')
     await advanceFlashWizard(page)

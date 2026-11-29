@@ -10,6 +10,19 @@ import { formatIssues, isProjectPath, validateProject } from './validate'
 const blue = presetByChip('STM32F103C8T6')!
 const good = (): Record<string, unknown> => JSON.parse(serializeProject(defaultProject('Blink', blue)))
 
+test('валидатор: дополнительные ключи GCC проверяются по белому списку', () => {
+  const p = defaultProject('Blink', blue)
+  p.configurations.Debug.extraFlags = ['-O2', '-g3', '-Wextra', '-Werror=return-type', '-DLED=1', '-ULED',
+    '-std=gnu11', '-fno-rtti', '-mthumb', '-mcpu=cortex-m3', '-Wl,--gc-sections']
+  assert.ok(validateProject(p).ok)
+  p.configurations.Debug.extraFlags = ['-B', '-wrapper', '-fplugin', '-specs', '--specs', '@flags.txt',
+    '--sysroot', '-Xlinker', '-Wl,--unknown', '-fuse-ld=custom', '-Wa,unknown', '-Wp,unknown']
+  const result = validateProject(p)
+  assert.equal(result.ok, false)
+  assert.deepEqual(result.ok ? [] : result.errors.map((e) => e.path),
+    p.configurations.Debug.extraFlags.map((_, i) => `configurations.Debug.extraFlags[${i}]`))
+})
+
 test('валидатор: проект Blue Pill из мастера корректен', () => {
   const r = validateProject(good())
   assert.ok(r.ok, r.ok ? '' : formatIssues(r.errors))

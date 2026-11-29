@@ -4,7 +4,7 @@ import { app, ipcMain } from 'electron'
 import { mkdir, readFile, stat, writeFile } from 'fs/promises'
 import { dirname, join } from 'path'
 import { validateSketchName } from '../files/naming'
-import { UserError, guard, needRoot, openRoot, parentAllowed } from '../files/ipc'
+import { UserError, guard, needRoot, openedProject, openRoot, parentAllowed } from '../files/ipc'
 import type { CliResult } from '../cli/types'
 import type { ProjectContext, ProviderStatus } from './interfaces'
 import { presetByChip } from './project/presets'
@@ -49,11 +49,12 @@ async function readProject(root: string): Promise<ProReadResult> {
 }
 
 async function runAction(kind: ProActionKind, configuration: string): Promise<ProActionResult> {
-  const root = needRoot()
+  const { root, revision } = openedProject()
   const r = await readProject(root)
+  if (openedProject().revision !== revision) throw new UserError('Проект сменился. Повторите действие.')
   if (!r.found) throw new UserError(`В папке нет файла ${PROJECT_FILE}.`)
   if (!r.ok) throw new UserError(r.error)
-  if (!r.project.configurations[configuration]) throw new UserError(`В проекте нет конфигурации «${configuration}».`)
+  if (!Object.hasOwn(r.project.configurations, configuration)) throw new UserError(`В проекте нет конфигурации «${configuration}».`)
   const ctx: ProjectContext = { root, project: r.project, configuration }
   try {
     switch (kind) {

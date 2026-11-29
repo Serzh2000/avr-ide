@@ -67,25 +67,30 @@ async function scanProject(root: string): Promise<{ headers: string[]; local: Se
   return { headers: [...headers].filter((header) => !local.has(header.toLowerCase())).slice(0, 100), local }
 }
 
+async function readProjectFile(root: string, name: string, signal?: AbortSignal): Promise<string | null> {
+  const path = join(root, name)
+  const info = await lstat(path).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e })
+  if (!info) return null
+  if (!info.isFile() || info.size > 128_000) throw new Error(`Не удалось безопасно прочитать ${name}.`)
+  return readFile(path, { encoding: 'utf8', signal })
+}
+
+export async function readLibraryRequests(root: string, signal?: AbortSignal) {
+  const manifest = await readProjectFile(root, LIBRARY_MANIFEST, signal)
+  return manifest === null ? [] : declaredDependencies(manifest)
+}
+
 export async function planProjectDependencies(root: string, fqbn: string, user: string, data: string): Promise<DependencyPlan> {
-  const readProjectFile = async (name: string): Promise<string | null> => {
-    const path = join(root, name)
-    const info = await lstat(path).catch((e: NodeJS.ErrnoException) => { if (e.code === 'ENOENT') return null; throw e })
-    if (!info) return null
-    if (!info.isFile() || info.size > 128_000) throw new Error(`Не удалось безопасно прочитать ${name}.`)
-    return readFile(path, 'utf8')
-  }
-  const yaml = await readProjectFile('sketch.yaml')
+  const yaml = await readProjectFile(root, 'sketch.yaml')
   const profile = yaml ? defaultProfile(yaml) : undefined
   if (profile) return { profile, install: [], choose: [], unknown: [], conflicts: [], needsIndex: false }
-  const manifest = await readProjectFile(LIBRARY_MANIFEST)
-  const declared = manifest !== null ? declaredDependencies(manifest) : []
+  const declared = await readLibraryRequests(root)
   const { headers, local } = await scanProject(root)
   const arch = parseFqbn(fqbn)?.arch ?? ''
   if (!headers.length && !declared.length) {
     return { install: [], choose: [], unknown: [], conflicts: [], needsIndex: false }
   }
-  const { availableHeaders, installed } = libraryAvailability({ userLibraryDirs: [join(user, 'libraries')], dataDirs: [data] }, fqbn, [...headers, ...EXTRA_TRANSPORTS])
+  const { availableHeaders, installed } = libraryAvailability({ userLibraryDirs: [join(user, 'libraries')], dataDirs: [data] }, fqbn, [...headers, ...EXTRA_TRANSPORTS], declared)
   for (const h of EXTRA_TRANSPORTS) if (local.has(h.toLowerCase())) availableHeaders.add(h)
   // Заголовок от старой копии (AsyncTCP 1.x и т. п.) не считается найденным: ставим актуальную версию из пакета,
   // при сборке она закрепляется через --library (см. shadowing.ts)

@@ -339,6 +339,7 @@ export interface WdProject {
   blocks: Block[]
   /** Ответы мастера «Страница для устройства», если страница собрана им (можно открыть мастер снова). */
   wizard?: import('./wizard').WizardSpec
+  wizardRevision?: string
 }
 
 export type IssueSeverity = 'error' | 'warning'
