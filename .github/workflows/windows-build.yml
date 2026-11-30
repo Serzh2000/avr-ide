@@ -54,18 +54,18 @@ jobs:
         run: |
           Copy-Item licenses/THIRD_PARTY.md release/THIRD_PARTY.md
 
-      - name: Fetch source for bundled ctags 5.8-arduino11
+      - name: Fetch source for bundled ctags 5.8-arduino12
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: arduino/ctags
-          ref: abc8fca7499f44c725122881cd380a88c37abe0e
+          ref: 740e75e1dca4adaaae8e66f16fc1573220235107
           path: ctags-source
           persist-credentials: false
 
       - name: Package corresponding ctags source
         run: |
-          $archive = Join-Path $PWD 'release/ctags-5.8-arduino11-source.zip'
-          git -C ctags-source archive --format=zip --prefix=ctags-5.8-arduino11/ --output=$archive HEAD
+          $archive = Join-Path $PWD 'release/ctags-5.8-arduino12-source.zip'
+          git -C ctags-source archive --format=zip --prefix=ctags-5.8-arduino12/ --output=$archive HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать архив исходников ctags' }
 
       - name: Attest build provenance
@@ -73,7 +73,7 @@ jobs:
         with:
           subject-path: |
             release/*.exe
-            release/ctags-5.8-arduino11-source.zip
+            release/ctags-5.8-arduino12-source.zip
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -81,6 +81,6 @@ jobs:
           path: |
             release/*.exe
             release/THIRD_PARTY.md
-            release/ctags-5.8-arduino11-source.zip
+            release/ctags-5.8-arduino12-source.zip
           if-no-files-found: error
           compression-level: 0

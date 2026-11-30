@@ -18,7 +18,7 @@ import {
 } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { gunzipSync } from 'node:zlib'
+import { gunzipSync, gzipSync } from 'node:zlib'
 import { verifyIndexSignature } from '../src/shared/arduino-index-signature.mjs'
 import '../src/renderer/src/uibuilder/tests/register.mjs'
 const { parseManifest } = await import('../src/main/cores/core.ts')
@@ -30,6 +30,8 @@ const BUNDLE = join(ROOT, 'build', 'cores-bundle')
 const RELEASE = join(ROOT, 'release')
 const ARDUINO_INDEX = 'https://downloads.arduino.cc/packages/package_index.json'
 const LIBRARY_INDEX = 'https://downloads.arduino.cc/libraries/library_index.json'
+// bsdtar из Windows (GNU tar из Git Bash zip не умеет).
+const tarExe = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar'
 
 /**
  * version: точная версия или 'latest:3' — последняя стабильная версия с major 3.
@@ -219,6 +221,26 @@ export function verifyLibraryIndex(compressed, signature, key) {
   verifyIndexSignature(gunzipSync(compressed, { maxOutputLength: 128 * 1024 * 1024 }), signature, key)
 }
 
+async function fetchIndexPair(indexUrl, timeout) {
+  const name = basename(new URL(indexUrl).pathname)
+  // Один официальный архив содержит индекс и его подпись из одного снимка.
+  const response = await fetch(indexUrl.replace(/\.json$/, '.tar.bz2'), { signal: AbortSignal.timeout(timeout) })
+  if (!response.ok) throw new Error(`HTTP ${response.status} для архива ${name}`)
+  const folder = join(CACHE, 'idx')
+  mkdirSync(folder, { recursive: true })
+  const archive = join(folder, name + '.' + randomUUID() + '.tar.bz2')
+  try {
+    writeFileSync(archive, Buffer.from(await response.arrayBuffer()), { flag: 'wx' })
+    return [name, name + '.sig'].map((entry) => {
+      const result = spawnSync(tarExe, ['-xOf', archive, entry], { maxBuffer: 128 * 1024 * 1024, windowsHide: true })
+      if (result.error || result.status !== 0 || !result.stdout.length) {
+        throw new Error(`Не удалось извлечь ${entry} из архива Arduino.`, { cause: result.error })
+      }
+      return result.stdout
+    })
+  } finally { rmSync(archive, { force: true }) }
+}
+
 let arduinoIndex
 function loadArduinoIndex() {
   return arduinoIndex ??= (async () => {
@@ -229,14 +251,8 @@ function loadArduinoIndex() {
       verifyIndexSignature(buf, sig)
       return { name, json: JSON.parse(buf.toString('utf8').replace(/^\uFEFF/, '')), buf, sig }
     }
-    const get = async (ext) => {
-      const res = await fetch(ARDUINO_INDEX + ext, { signal: AbortSignal.timeout(30_000) })
-      if (!res.ok) throw new Error(`HTTP ${res.status} для ${name}${ext}`)
-      return Buffer.from(await res.arrayBuffer())
-    }
     try {
-      const pair = verified(...await Promise.all([get(''), get('.sig')]))
-      mkdirSync(folder, { recursive: true })
+      const pair = verified(...await fetchIndexPair(ARDUINO_INDEX, 30_000))
       const temp = pairFile + '.' + randomUUID() + '.tmp'
       try {
         writeFileSync(temp, JSON.stringify([pair.buf.toString('base64'), pair.sig.toString('base64')]), { flag: 'wx' })
@@ -260,15 +276,10 @@ let libraryPair
 export async function loadLibraryIndex() {
   if (libraryPair) return libraryPair
   const path = join(CACHE, 'idx', 'library-index-pair.json')
-  const get = async (extension) => {
-    const response = await fetch(LIBRARY_INDEX + extension, { signal: AbortSignal.timeout(60_000) })
-    if (!response.ok) throw new Error(`HTTP ${response.status} для индекса библиотек`)
-    return Buffer.from(await response.arrayBuffer())
-  }
   try {
-    const [gz, sig] = await Promise.all([get('.gz'), get('.sig')])
-    verifyLibraryIndex(gz, sig)
-    mkdirSync(dirname(path), { recursive: true })
+    const [index, sig] = await fetchIndexPair(LIBRARY_INDEX, 60_000)
+    verifyIndexSignature(index, sig)
+    const gz = gzipSync(index)
     const temp = path + '.' + randomUUID() + '.tmp'
     try {
       writeFileSync(temp, JSON.stringify([gz.toString('base64'), sig.toString('base64')]), { flag: 'wx' })
@@ -461,7 +472,7 @@ export async function verifyPack(folder, manifest, spec) {
       got.size !== file.size || got.sha256 !== file.sha256
   })) throw new Error(`Версия или состав пакета ${spec.id} не совпадает с индексами.`)
   const ctags = expected.find((file) => file.kind === 'tool' && file.packager === 'builtin' && file.name === 'ctags')
-  if (ctags?.version !== '5.8-arduino11') throw new Error('Подготовьте исходники версии ctags из комплекта и обновите уведомление выпуска.')
+  if (ctags?.version !== '5.8-arduino12') throw new Error('Подготовьте исходники версии ctags из комплекта и обновите уведомление выпуска.')
   if (spec.id === 'esp32' && expected.find((file) => file.kind === 'tool' && file.name === 'dfu-util')?.version !== '0.11.0-arduino5') {
     throw new Error('Версия dfu-util изменилась. Проверьте исходники и лицензию этой сборки перед выпуском.')
   }
@@ -470,8 +481,6 @@ export async function verifyPack(folder, manifest, spec) {
 function zipFolder(folder) {
   const zip = folder + '.zip'
   console.log(`  архив ${zip} (bsdtar, без сжатия: архивы уже сжаты)…`)
-  // bsdtar из Windows (GNU tar из Git Bash zip не умеет)
-  const tarExe = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar'
   const r = spawnSync(tarExe, ['-a', '-c', '-f', zip, '--options', 'zip:compression=store', '-C', dirname(folder), folder.split(/[\\/]/).pop()], { stdio: 'inherit' })
   if (r.error || r.status !== 0) throw new Error('Не удалось создать ZIP комплекта.', { cause: r.error })
   const check = spawnSync(tarExe, ['-xOf', zip, basename(folder) + '/manifest.json'], { encoding: 'utf8' })

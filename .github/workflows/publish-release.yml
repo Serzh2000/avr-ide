@@ -56,7 +56,7 @@ jobs:
           cd out
           installer="AVR.IDE-Setup-$version.exe"
           portable="AVR.IDE-$version-portable.exe"
-          sources=ctags-5.8-arduino11-source.zip
+          sources=ctags-5.8-arduino12-source.zip
           mv -- "AVR IDE-Setup-$version.exe" "$installer"
           mv -- "AVR IDE-$version-portable.exe" "$portable"
           assets=("$installer" "$portable" "$sources" THIRD_PARTY.md)
