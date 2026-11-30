@@ -121,7 +121,10 @@ function CircuitPythonWorkspace(): ReactNode {
           <Button variant="primary" disabled={busy} loading={operation === 'deploy'} onClick={() => void perform('deploy', async () => {
             const result = await api.deploy(text)
             if (!result.ok) setError(result.error)
-            else if (result.data) setMessage(`code.py записан на ${result.data.board}. Вывод print() и ошибки видны в последовательной консоли USB.`)
+            else if (result.data) {
+              if (result.data.savedOpen) setSaved(text)
+              setMessage(`code.py записан на ${result.data.board}. Вывод print() и ошибки видны в последовательной консоли USB.`)
+            }
           })}>Записать на плату…</Button>
         </>}
       >

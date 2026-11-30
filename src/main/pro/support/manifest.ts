@@ -197,6 +197,16 @@ export const SUPPORT_DEVICES: Record<string, SupportSet> = {
   "commit": "dc04e41afbd7c204cd09f2fa5dd29658efbaff6c",
   "files": [
    {
+    "path": "Include/stm32l432xx.h",
+    "size": 1114378,
+    "sha1": "b6a93bb59981b1cbaa3c54647ae52fbb91d1465d"
+   },
+   {
+    "path": "Source/Templates/gcc/startup_stm32l432xx.s",
+    "size": 11433,
+    "sha1": "27b2be004636f8f20dd12d3404a33a8109d47110"
+   },
+   {
     "path": "Include/stm32l476xx.h",
     "size": 1411712,
     "sha1": "c5950386a61c4b3d506f677266c3a9efb22791fd"

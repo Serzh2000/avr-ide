@@ -192,12 +192,19 @@ test('queries: ссылки — только свои файлы, границы
 
 test('queries: переименование — статическая функция только в своём файле, план с подсчётом, проверки имени', async () => {
   const { ix } = await build()
-  const p = await renamePlan(ix, req('C:/proj/src/main.c', MAIN_C, 'helper();', 1), 'blink_helper', textSource(ix))
+  const source = textSource(ix)
+  let reads = 0
+  const p = await renamePlan(ix, req('C:/proj/src/main.c', MAIN_C, 'helper();', 1), 'blink_helper', {
+    all: source.all,
+    read: async (path) => ++reads === 1 ? source.read(path) : '\n' + await source.read(path)
+  })
+  assert.equal(reads, 1)
   assert.ok(p.ok)
   if (!p.ok) return
   assert.equal(p.files.length, 1, 'static helper есть и в other.c, но это другая функция')
   assert.equal(p.files[0].path, 'C:/proj/src/main.c')
   assert.equal(p.files[0].count, 2)
+  assert.equal(p.files[0].previous, MAIN_C)
   assert.match(p.files[0].newText, /static void blink_helper\(void\)/)
   assert.ok(!/\bhelper\b/.test(p.files[0].newText.replace(/blink_helper/g, '')))
   const g = await renamePlan(ix, req('C:/proj/src/main.c', MAIN_C, 'led_on(6)', 1), 'led_set', textSource(ix))
@@ -239,4 +246,17 @@ test('реальный проект F103: включения, SysTick_Config, п
   assert.ok(Date.now() - t0 < 1000)
   assert.ok(b.stats.parsed <= 3, `из кэша, перечитано ${b.stats.parsed}`)
   console.log(`# F103: первичная ${a.stats.ms} мс (${a.stats.symbols} символов, ${a.stats.files} файлов), из кэша ${b.stats.ms} мс`)
+})
+
+test('индекс включает заголовки из проекта и SDK, учитывает границы корней', async () => {
+  const root = '/school/sketch'
+  const sdk = '/sdk/include'
+  const fs = vfs({
+    [root + '/src/main.c']: '#include "../../another/header.h"\n#include <sdk.h>\n#include "own.h"\n',
+    [root + '/src/own.h']: 'int local(void);\n',
+    '/school/another/header.h': 'int foreign(void);\n',
+    [sdk + '/sdk.h']: 'int sdk_func(void);\n'
+  })
+  const result = await buildIndex({ root, sources: ['src'], includes: [], extraIncludeDirs: [sdk], defines: [], fs })
+  assert.deepEqual(result.files.map((file) => file.path).sort(), [root + '/src/main.c', root + '/src/own.h', sdk + '/sdk.h'])
 })

@@ -31,7 +31,7 @@ export default {
       await page.waitExists('[data-testid=wd-insert-result].ok')
       const dir = join(sketchbook, name)
       const header = await waitFile(join(dir, 'web_generated.h'), '#include <RPAsyncTCP.h>')
-      assertIncludes(header, 'wd_send("temperature", temperature)', 'страница читает переменную скетча')
+      assertIncludes(header, 'wd_send("temperature", ::temperature)', 'страница читает переменную скетча')
       assertIncludes(await waitFile(join(dir, 'web_design.json'), '"pico-w"'), '"external": true', 'привязка сохранена')
       await page.click({ sel: '.uib-modal button', text: 'Закрыть' })
       await page.click({ sel: '[data-testid=tab]', text: `${name}.ino` })

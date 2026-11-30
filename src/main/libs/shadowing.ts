@@ -4,8 +4,8 @@
 // Итог — ESP Async WebServer 3.x собирается со старым транспортом и падает с
 // «passing 'const AsyncServer' as 'this' argument discards qualifiers».
 // Здесь находим такие пары; при сборке актуальная версия передаётся через --library (у неё высший приоритет).
-import { readdir, readFile, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import { compareLibraryVersions, type DependencyRequest } from './dependencies'
 import { parseProperties } from '../libsource/props'
 
@@ -60,6 +60,20 @@ export async function duplicateLibraryNames(root: string): Promise<string[]> {
     seen.add(name)
   }
   return [...duplicates]
+}
+
+/** Проверяем папку из карточки до операции CLI, которая принимает только имя. */
+export async function matchesLibraryCopy(root: string, name: string, selected: string): Promise<boolean> {
+  const matches: string[] = []
+  for (const folder of await libraryFolders(root)) {
+    const dir = join(root, folder)
+    const props = await libraryProps(dir)
+    if ((props['name'] || folder).toLowerCase() === name.toLowerCase()) matches.push(dir)
+  }
+  if (matches.length !== 1 || !(await lstat(matches[0])).isDirectory()) return false
+  const canon = await realpath(matches[0])
+  const expected = await realpath(resolve(selected)).catch(() => null)
+  return expected === canon
 }
 
 interface Selection { arch?: string; declared?: DependencyRequest[] }

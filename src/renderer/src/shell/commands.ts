@@ -3,8 +3,9 @@ import { useBuild } from '../build/useBuild'
 import { findBoardName } from '../build/boardRows'
 import { defaultsOf, useBoardOptions, valueLabel } from '../build/boardOptions'
 import { baseFqbn, fqbnOptions, platformOfFqbn, portPolicy } from '../../../main/cli/fqbn'
-import { useProject } from './project'
+import { checkOpenBlocksBeforeBuild, useProject } from './project'
 import { requestConnect, syncPagesBeforeBuild, usePageLink } from './pageLink'
+import { syncClosedBlocksBeforeBuild } from '../blocks/syncBoard'
 import { isEspPlatform, platformOf } from '../build/boards'
 import { webPlatformFor } from '../webdesign/core/targets'
 import { useUiBuilder } from '../uibuilder/store'
@@ -13,7 +14,7 @@ import type { PageKind } from '../uibuilder/sketch/integrate'
 import { clamp, useUi } from './ui'
 import { runProAction, useProStore } from '../pro/proStore'
 import { openCircuitPython } from '../circuitpython/store'
-import { runExportBuild, useProBuild } from '../pro/buildStore'
+import { openConfigurations, runExportBuild, useProBuild } from '../pro/buildStore'
 import { openBottom, useHw } from '../pro/hwStore'
 import { openPins } from '../pro/pins/pinsStore'
 import { confirmDialog } from './dialogs'
@@ -91,74 +92,100 @@ export async function runBuild(upload: boolean, opts: { fqbn?: string } = {}): P
   const sameSelection = (): boolean => {
     const current = useProject.getState()
     const selection = useUi.getState()
-    return current.root === root && current.mainFile === mainFile && selection.fqbn === ui.fqbn && (!upload || selection.port === ui.port)
+    return current.root === root && current.projectRevision === p.projectRevision && current.mainFile === mainFile &&
+      selection.fqbn === ui.fqbn && (!upload || selection.port === ui.port)
   }
   preparingBuild = true
   try {
-    if (upload && platform === 'stm32') await useBoardOptions.getState().load(fqbn)
-    if (!sameSelection()) return
-    const target = upload ? uploadPort(fqbn, ui.port) : null
-    if (target?.missing) return chooseUploadPort('Выберите порт подключённой платы.')
-    if (target?.policy === 'optional' && platform === 'stm32') {
-      ui.notify('Не удалось определить способ загрузки STM32. Проверьте «Параметры платы».', {
-        action: { label: 'Параметры платы', run: () => ui.setPicker('options') }
-      })
-      return
-    }
     if (!(await p.saveAll()) || !sameSelection()) return
+    if (!await (checkOpenBlocksBeforeBuild() ?? syncClosedBlocksBeforeBuild(fqbn)) || !sameSelection()) return
     if (!(await syncPagesBeforeBuild(fqbn)) || !sameSelection()) return
     if (fqbn === ui.fqbn && ui.settings.autoRestoreLibraries) {
       if (await checkDependencies('build') === 'cancelled' || !sameSelection()) return
     }
 
     let serial = false
-    const port = target?.port ?? null
-    if (port !== null && target) {
-      const connected = await b.refreshPorts()
-      if (!sameSelection()) return
-      if (!connected) return chooseUploadPort('Не удалось проверить список портов. Обновите его и повторите загрузку.')
-      const issue = uploadPortIssue(fqbn, target.policy, port, connected)
-      if (issue === 'disconnected') {
-        const hint = platform === 'rp2040' ? ' Для BOOTSEL снимите выбор порта в списке.' : ''
-        return chooseUploadPort(`Порт ${port} не подключён. Выберите порт нужной платы.${hint}`)
-      }
-      if (issue === 'mismatch') return chooseUploadPort(`На ${port} обнаружена другая плата. Проверьте модель и порт.`)
-      serial = connected.some((entry) => samePort(entry.address, port) && entry.protocol === 'serial')
-    }
-    if (target && port === null && platform === 'rp2040') {
-      const answer = await confirmDialog({
-        title: 'Загрузить через BOOTSEL?',
-        message: `Цель — ${boardName(fqbn)}. Отключите остальные платы в режиме BOOTSEL. Подключите целевую плату по USB, удерживая BOOTSEL, и дождитесь появления её диска.`,
-        buttons: [{ id: 'cancel', label: 'Отмена' }, { id: 'upload', label: 'Загрузить', kind: 'primary' }]
-      })
-      if (answer !== 'upload') return
-    }
-    if (!sameSelection() || useBuild.getState().busy) return
-    if (p.hasDirty()) {
-      ui.notify('Во время подготовки скетч изменился. Повторите операцию, чтобы сохранить правки.')
-      return
-    }
-
     const revision = useProject.getState().buildRevision
     const isCurrent = (): boolean => sameSelection() && useProject.getState().buildRevision === revision
-    const where = target ? (port ? ' → ' + port : ' → без COM-порта') : ''
-    b.append(`\n=== ${upload ? 'Загрузка' : 'Проверка'}: ${boardName(fqbn)}${where} ===\n`)
-    const launch = upload ? window.api.cli.upload(mainFile, fqbn, port).then((r) => {
-      if (!r.ok && sameSelection()) {
-        const config = p.tree.find((node) => !node.dir && node.name === 'sketch.yaml')
-        ui.notify(r.error, {
-          kind: 'error',
-          action: config && r.error.includes('sketch.yaml')
-            ? { label: 'Открыть sketch.yaml', run: () => void p.openFile(config.path) }
-            : { label: 'Открыть вывод', run: () => ui.showBottom('output') }
-        })
+    const source = { root, fqbn, revision, port: null as string | null }
+    const skipForPort = (message: string): null => { chooseUploadPort(message); return null }
+    const launch = async (signal: AbortSignal) => {
+      let preparationId: number | undefined
+      try {
+        let profileYaml: string | undefined
+        let profilePolicy: 'required' | 'none' | undefined
+        if (upload && platform === 'stm32' && portPolicy(fqbn) === 'optional') {
+          const fromProfile = await window.api.cli.profilePortPolicy(mainFile, fqbn)
+          if (fromProfile.ok && fromProfile.data) preparationId = fromProfile.data.opId
+          if (signal.aborted || !sameSelection()) return null
+          if (!fromProfile.ok) { ui.notify(fromProfile.error, { kind: 'error' }); return null }
+          if (fromProfile.data) {
+            profilePolicy = fromProfile.data.policy
+          } else await useBoardOptions.getState().load(fqbn)
+        }
+        if (signal.aborted || !sameSelection()) return null
+        const target = upload ? (profilePolicy
+          ? { policy: profilePolicy, port: profilePolicy === 'required' ? ui.port || null : null, missing: profilePolicy === 'required' && !ui.port }
+          : uploadPort(fqbn, ui.port)) : null
+        if (target?.missing) return skipForPort('Выберите порт подключённой платы.')
+        if (target?.policy === 'optional' && platform === 'stm32') {
+          ui.notify('Не удалось определить способ загрузки STM32. Проверьте «Параметры платы».', {
+            action: { label: 'Параметры платы', run: () => ui.setPicker('options') }
+          })
+          return null
+        }
+
+        const port = target?.port ?? null
+        source.port = port
+        if (port !== null && target) {
+          const connected = await b.refreshPorts()
+          if (signal.aborted || !sameSelection()) return null
+          if (!connected) return skipForPort('Не удалось проверить список портов. Обновите его и повторите загрузку.')
+          const issue = uploadPortIssue(fqbn, target.policy, port, connected)
+          if (issue === 'disconnected') {
+            const hint = platform === 'rp2040' ? ' Для BOOTSEL снимите выбор порта в списке.' : ''
+            return skipForPort(`Порт ${port} не подключён. Выберите порт нужной платы.${hint}`)
+          }
+          if (issue === 'mismatch') return skipForPort(`На ${port} обнаружена другая плата. Проверьте модель и порт.`)
+          serial = connected.some((entry) => (samePort(entry.address, port) || entry.aliases?.includes(port)) && entry.protocol === 'serial')
+        }
+        if (target && port === null && platform === 'rp2040') {
+          const config = await window.api.cli.uploadConfig(mainFile, fqbn)
+          if (signal.aborted || !sameSelection()) return null
+          if (!config.ok) { ui.notify(config.error, { kind: 'error' }); return null }
+          profileYaml = config.data
+          const answer = await confirmDialog({
+            title: 'Загрузить через BOOTSEL?',
+            message: `Цель — ${boardName(fqbn)}. Отключите остальные платы в режиме BOOTSEL. Подключите целевую плату по USB, удерживая BOOTSEL, и дождитесь появления её диска.`,
+            buttons: [{ id: 'cancel', label: 'Отмена' }, { id: 'upload', label: 'Загрузить', kind: 'primary' }]
+          })
+          if (answer !== 'upload') return null
+        }
+        if (signal.aborted || !sameSelection()) return null
+        if (!isCurrent() || p.hasDirty()) {
+          ui.notify('Во время подготовки скетч изменился. Повторите операцию, чтобы сохранить правки.')
+          return null
+        }
+
+        const where = target ? (port ? ' → ' + port : ' → без COM-порта') : ''
+        b.append(`\n=== ${upload ? 'Загрузка' : 'Проверка'}: ${boardName(fqbn)}${where} ===\n`)
+        return upload ? await window.api.cli.upload(mainFile, fqbn, port, profileYaml, preparationId).then((r) => {
+          if (!r.ok && sameSelection()) {
+            const config = p.tree.find((node) => !node.dir && node.name === 'sketch.yaml')
+            ui.notify(r.error, {
+              kind: 'error',
+              action: config && r.error.includes('sketch.yaml')
+                ? { label: 'Открыть sketch.yaml', run: () => void p.openFile(config.path) }
+                : { label: 'Открыть вывод', run: () => ui.showBottom('output') }
+            })
+          }
+          return r
+        }) : window.api.cli.compile(mainFile, fqbn)
+      } finally {
+        if (preparationId !== undefined) await window.api.cli.releaseProfileUpload(preparationId)
       }
-      return r
-    }) : window.api.cli.compile(mainFile, fqbn)
-    const done = await b.run(launch, upload ? 'upload' : 'compile', upload ? 'Сборка и загрузка…' : 'Компиляция…', {
-      source: { root, fqbn, revision, port },
-      isCurrent
-    })
+    }
+    const done = await b.run(launch, upload ? 'upload' : 'compile', upload ? 'Подготовка загрузки…' : 'Компиляция…', { source, isCurrent })
     if (!isCurrent() || !done || done.cancelled) return
     if (done.code === 0 && upload) {
       ui.notify('Скетч загружен на плату.', { kind: 'ok', action: serial
@@ -252,7 +279,7 @@ export function getCommands(): Command[] {
     { id: 'pro.clean', category: 'Сборка', title: 'Очистить результаты сборки (Pro)', run: () => runProAction('clean'), enabled: () => useProStore.getState().proMode && !!useProStore.getState().project },
     { id: 'pro.export', category: 'Сборка', title: 'Экспорт сборки: Makefile и CMakeLists.txt (Pro)', run: () => runExportBuild(), enabled: () => useProStore.getState().proMode && !!useProStore.getState().project },
     { id: 'pro.pins', category: 'Проект', title: 'Выводы и тактирование: конфигуратор выводов (Pro)', run: () => openPins(), enabled: () => useProStore.getState().proMode && !!useProStore.getState().project },
-    { id: 'pro.configs', category: 'Сборка', title: 'Конфигурации сборки: Debug, Release… (Pro)', run: () => useProBuild.getState().setDialog({ kind: 'configs' }), enabled: () => useProStore.getState().proMode && !!useProStore.getState().project },
+    { id: 'pro.configs', category: 'Сборка', title: 'Конфигурации сборки: Debug, Release… (Pro)', run: openConfigurations, enabled: () => useProStore.getState().proMode && !!useProStore.getState().project },
     { id: 'pro.toolchain', category: 'Сборка', title: 'Установить компилятор ARM (Pro)', run: async () => { await useProBuild.getState().refreshToolchain(); useProBuild.getState().setDialog({ kind: 'toolchain', resume: false }) }, enabled: () => useProStore.getState().proMode },
     { id: 'view.size', category: 'Вид', title: 'Панель «Размер» (Flash и RAM последней сборки)', run: () => ui().showBottom('size'), enabled: () => useProStore.getState().proMode },
     { id: 'view.swo', category: 'Вид', title: 'Панель «SWO» (printf через ITM)', run: () => ui().showBottom('swo'), enabled: () => useProStore.getState().proMode },
@@ -289,7 +316,7 @@ export function getCommands(): Command[] {
     { id: 'font.dec', category: 'Настройки', title: 'Уменьшить шрифт редактора', keys: 'Ctrl+-', run: () => ui().setSettings({ fontSize: clamp(ui().settings.fontSize - 1, 10, 28) }) },
     { id: 'theme.toggle', category: 'Настройки', title: 'Переключить тему (тёмная / светлая)', run: () => ui().setSettings({ theme: ui().settings.theme === 'dark' ? 'light' : 'dark' }) },
     { id: 'autosave.toggle', category: 'Настройки', title: 'Автосохранение: включить / выключить', run: () => ui().setSettings({ autosave: !ui().settings.autosave }) },
-    { id: 'cli.index', category: 'Платы', title: 'Обновить индекс плат и библиотек', run: async () => { ui().showBottom('output'); await useBuild.getState().run(window.api.cli.updateIndex(), 'index-update', 'Обновление индекса') }, enabled: () => !useProStore.getState().proMode },
+    { id: 'cli.index', category: 'Платы', title: 'Обновить индекс плат и библиотек', run: async () => { ui().showBottom('output'); await useBuild.getState().run(() => window.api.cli.updateIndex(), 'index-update', 'Обновление индекса') }, enabled: () => !useProStore.getState().proMode },
     { id: 'cli.recheck', category: 'Платы', title: 'Проверить arduino-cli заново', run: async () => { const s = await useBuild.getState().recheck(); ui().notify(s.found ? 'arduino-cli найден.' : 'arduino-cli не найден.') }, enabled: () => !useProStore.getState().proMode }
   ]
 }

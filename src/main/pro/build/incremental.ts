@@ -1,4 +1,5 @@
 // Инкрементальность: что нужно пересобрать (по времени изменения файлов и хэшу команды) и пул параллельных заданий.
+import { posix } from 'node:path'
 import { parseDepFile } from './depfile'
 import type { BuildState, CompileJob, FullPlan } from './plan'
 
@@ -31,8 +32,7 @@ export async function needsLink(plan: FullPlan, state: BuildState, rebuilt: bool
   if (rebuilt) return true
   const e = await fs.mtime(plan.link.elf)
   if (e === null || state.link !== plan.link.sig) return true
-  const ls = await fs.mtime(plan.linkerScript)
-  if (ls === null || ls > e) return true
+  if (!await currentLinkScripts(plan.linkerScript, e, fs, new Set())) return true
   for (const j of plan.jobs) {
     const t = await fs.mtime(j.obj)
     if (t === null || t > e) return true
@@ -48,14 +48,36 @@ export async function runPool<T>(items: T[], limit: number, worker: (item: T, in
   let ok = 0
   let failed = 0
   const run = async (): Promise<void> => {
-    for (;;) {
-      if (failed > 0 || signal?.aborted) return
-      const i = next++
-      if (i >= items.length) return
-      if (await worker(items[i], i)) ok++
-      else failed++
-    }
+    try {
+      for (;;) {
+        if (failed > 0 || signal?.aborted) return
+        const i = next++
+        if (i >= items.length) return
+        if (await worker(items[i], i)) ok++
+        else failed++
+      }
+    } catch (e) { failed++; throw e }
   }
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, () => run()))
+  const settled = await Promise.allSettled(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, () => run()))
+  const error = settled.find((result) => result.status === 'rejected')
+  if (error) throw error.reason
   return { ok, failed, notStarted: items.length - ok - failed }
+}
+
+async function currentLinkScripts(path: string, elf: number, fs: FsLike, seen: Set<string>): Promise<boolean> {
+  if (seen.has(path)) return true
+  if (seen.size >= 128) return false
+  seen.add(path)
+  const [mtime, text] = await Promise.all([fs.mtime(path), fs.readText(path)])
+  if (mtime === null || mtime > elf || text === null) return false
+  // GNU ld ищет INCLUDE в рабочей папке и по путям поиска. Если локальный путь не читается, перелинкуем.
+  const script = text.replace(/\/\*[\s\S]*?\*\//g, '')
+  if (/\b(?:SEARCH_DIR|INPUT|GROUP|STARTUP)\s*\(/i.test(script)) return false
+  for (const item of script.matchAll(/\bINCLUDE\b\s*("[^"\r\n]+"|[^\s;{}]+)?/gi)) {
+    const name = item[1]?.replace(/^"|"$/g, '')
+    const relative = name && posix.normalize(name)
+    if (!name || !relative || relative === '..' || relative.startsWith('../') || !/^[A-Za-z0-9_. /-]+$/.test(name) || name.startsWith('/') ||
+        !await currentLinkScripts(relative, elf, fs, seen)) return false
+  }
+  return true
 }

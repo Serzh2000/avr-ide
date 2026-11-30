@@ -27,6 +27,9 @@ function withVars(p: WdProject): WdProject {
 function allBlocksProject(platform: 'esp32' | 'esp8266' = 'esp32'): WdProject {
   const p = withVars(createProject(platform))
   p.wifi.ssid = 'net'
+  p.wifi.apPassword = 'test-panel-5678'
+  p.wifi.mode = 'ap'
+  p.variables.push({ name: 'networkName', type: 'String', init: '' }, { name: 'networkPass', type: 'String', init: '' }, { name: 'networkSave', type: 'bool', init: '' })
   const sec = createBlock('section', 'all')
   p.blocks.push(sec)
   const put = (b: WdProject['blocks'][0]): void => {
@@ -47,14 +50,15 @@ function allBlocksProject(platform: 'esp32' | 'esp8266' = 'esp32'): WdProject {
   by('textarea1').binding = { kind: 'var', variable: 'sv', direction: 'fromUi' }
   by('log1').binding = { kind: 'var', variable: 'sv', direction: 'toUi' }
   by('badge1').binding = { kind: 'var', variable: 'iv', direction: 'toUi' }
-  by('pad1').binding = { kind: 'var', variable: 'sv', direction: 'fromUi' }
+  p.variables.push({ name: 'padValue', type: 'String', init: '' })
+  by('pad1').binding = { kind: 'var', variable: 'padValue', direction: 'fromUi' }
   by('clock1').props.clockMode = 'uptime'
   by('clock1').binding = { kind: 'var', variable: 'iv', direction: 'toUi' }
   by('table1').props.rows = 'A|B\nx|{fv}\ny|{iv}'
   by('list1').props.rows = 'one\ntwo {iv}'
-  by('wifisetup1').props.varSsid = 'sv'
-  by('wifisetup1').props.varPass = 'sv'
-  by('wifisetup1').props.varSave = 'bv'
+  by('wifisetup1').props.varSsid = 'networkName'
+  by('wifisetup1').props.varPass = 'networkPass'
+  by('wifisetup1').props.varSave = 'networkSave'
   by('link3').props.href = '#'
   return p
 }
@@ -243,10 +247,11 @@ test('валидатор: вложенность, переменные форм�
 test('C++: переменные из шаблонов таблицы и формы WiFi, журнал, OTA-подсказка', () => {
   const p = TEMPLATES.find((t) => t.id === 'site')!.build('esp32')
   p.wifi.ssid = 'net'
+  p.wifi.apPassword = 'test-panel-5678'
   const h = generateCpp(p).header
-  assert.match(h, /wd_send\("temp", temp\)/)
-  assert.match(h, /if \(key == "wifi_ssid"\) \{ wifi_ssid = val; \}/)
-  assert.match(h, /else if \(key == "wifi_save"\) \{ wifi_save = wd_truthy\(val\); \}/)
+  assert.match(h, /wd_send\("temp", ::temp\)/)
+  assert.match(h, /::wifi_ssid = std::move\(ssid\); ::wifi_pass = std::move\(pass\); ::wifi_save = true;/)
+  assert.doesNotMatch(h, /wd_key == "wifi_(?:ssid|pass|save)"/)
   assert.match(h, /OTA: на странице есть форма/)
   assert.match(h, /void wdLog|static void wdLog/)
   const code = h.replace(/R"WDPAGE\([\s\S]*?\)WDPAGE"/, '""')
@@ -270,6 +275,7 @@ test('шаблоны: не менее 20, уникальные id, катего�
     for (const platform of ['esp32', 'esp8266'] as const) {
       const p = t.build(platform)
       p.wifi.ssid = 'net'
+      p.wifi.apPassword = 'test-panel-5678'
       const issues = validate(p)
       assert.deepEqual(issues.filter((i) => i.severity === 'error').map((i) => i.message), [], `${t.id}/${platform}`)
       assert.deepEqual(issues.filter((i) => i.severity === 'warning' && i.code !== 'ota-handler' && i.code !== 'page-size-warn').map((i) => `${i.code}: ${i.message}`), [], `${t.id}/${platform}: предупреждения`)

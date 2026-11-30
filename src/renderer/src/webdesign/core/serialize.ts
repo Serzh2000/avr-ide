@@ -2,7 +2,7 @@
 import { parseWizardSpec } from './wizard'
 import { BLOCKS } from './blocks'
 import { has } from './escape'
-import { createProject, defaultDevice, defaultTheme, defaultWifi, defaultPage } from './factory'
+import { createProject, defaultDevice, defaultTheme, defaultWifi, defaultPage, findBlock } from './factory'
 import { PALETTE_KEYS, WD_VERSION } from './types'
 import type { Binding, Block, BlockType, Platform, SitePage, WdProject, WdVariable } from './types'
 
@@ -28,6 +28,20 @@ function clean(v: unknown): Record<string, unknown> {
 
 const MAX_BLOCKS = 600
 const MAX_DEPTH = 12
+
+export function pageBlockLimitError(blocks: readonly Block[]): string | null {
+  let count = 0
+  const visit = (items: readonly Block[], depth: number): string | null => {
+    if (items.length && depth > MAX_DEPTH) return 'Слишком глубокая вложенность блоков.'
+    for (const block of items) {
+      if (++count > MAX_BLOCKS) return 'Слишком много блоков. Максимум ' + MAX_BLOCKS + '.'
+      const error = visit(block.children, depth + 1)
+      if (error) return error
+    }
+    return null
+  }
+  return visit(blocks, 0)
+}
 
 function str(v: unknown, d: string): string {
   return typeof v === 'string' ? v : d
@@ -145,6 +159,7 @@ export function parseProject(text: string): ParseResult {
     password: str(w.password, dw.password),
     apSsid: str(w.apSsid, dw.apSsid),
     apPassword: str(w.apPassword, dw.apPassword),
+    ...(w.fallbackAp === true ? { fallbackAp: true } : {}),
     hostname: str(w.hostname, dw.hostname)
   }
   const dv = clean(raw.device)
@@ -158,6 +173,10 @@ export function parseProject(text: string): ParseResult {
     ledcApi: oneOf(dv.ledcApi, ['v2', 'v3'] as const, 'v3'),
     serveApi: oneOf(dv.serveApi, ['send', 'send_P'] as const, 'send'),
     serialLog: bool(dv.serialLog, true)
+  }
+  if (dv.drive !== undefined) {
+    const drive = clean(dv.drive)
+    p.device.drive = { open: str(drive.open, ''), close: str(drive.close, ''), pauseMs: numv(drive.pauseMs, 0) }
   }
 
   if (Array.isArray(raw.variables)) {
@@ -178,7 +197,7 @@ export function parseProject(text: string): ParseResult {
       if (isObj(x) && typeof x.id === 'string') pgs.push({ id: x.id, title: str(x.title, x.id) })
     }
   }
-  if (pgs.length) p.pages = pgs.slice(0, 20)
+  if (pgs.length) p.pages = pgs
   const errs: string[] = []
   const count = { n: 0 }
   if (Array.isArray(raw.blocks)) {
@@ -188,6 +207,13 @@ export function parseProject(text: string): ParseResult {
     }
   }
   if (errs.length) return { ok: false, error: errs[0] }
+  // В старом шаблоне «Шторы и ворота» обе кнопки сохранялись без общей пары.
+  if (!p.device.drive) {
+    const buttons = findBlock(p, 'cur_btns')?.children
+    if (buttons?.some((b) => b.id === 'b_open') && buttons.some((b) => b.id === 'b_close')) {
+      p.device.drive = { open: 'b_open', close: 'b_close', pauseMs: 1000 }
+    }
+  }
   if (raw.wizard !== undefined) {
     const wz = parseWizardSpec(raw.wizard, platform)
     if (wz) {

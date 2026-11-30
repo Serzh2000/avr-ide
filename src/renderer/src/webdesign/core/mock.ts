@@ -18,11 +18,13 @@ interface SimKey {
 
 export function simKeys(p: WdProject): SimKey[] {
   const map = new Map<string, SimKey>()
+  const secrets = new Set<string>()
   const add = (k: string, t: string, init: unknown, min: number, max: number, auto: boolean, isLog = false): void => {
     const prev = map.get(k)
     map.set(k, { k, t: isLog ? 'log' : t, min, max, init, auto: (prev?.auto ?? false) || auto })
   }
   walk(p.blocks, (b) => {
+    if (b.type === 'wifisetup' && b.props.varPass) secrets.add(b.props.varPass)
     const min = num(b.props.min, 0)
     const max = num(b.props.max, 100)
     const k = bindingKey(b.binding)
@@ -49,12 +51,15 @@ export function simKeys(p: WdProject): SimKey[] {
       add(r.name, t, t === 'bool' ? false : t === 'String' ? (v?.init ?? '') : Number(v?.init) || 0, 0, 100, true)
     }
   })
-  return [...map.values()]
+  return [...map.values()].filter(({ k }) => !secrets.has(k))
 }
 
 export function buildMockScript(p: WdProject): string {
+  const portals: string[] = []
+  walk(p.blocks, (b) => { if (b.type === 'wifisetup') portals.push(b.id) })
   return String.raw`(function () {
   var SIM = ${jsonForScript(simKeys(p))};
+  var PORTALS = ${jsonForScript(portals)};
   var vals = {};
   SIM.forEach(function (s) { vals[s.k] = s.init; });
   function MockWS(url) {
@@ -86,8 +91,20 @@ export function buildMockScript(p: WdProject): string {
       });
     }, 1000);
     this.send = function (d) {
-      (window.__wdSent = window.__wdSent || []).push(String(d));
-      try { var m = JSON.parse(d); if (m && m.t === 'set' && typeof m.k === 'string') vals[m.k] = m.v; } catch (e) {}
+      try {
+        var m = JSON.parse(d);
+        if (!m || typeof m.k !== 'string') return;
+        var sent = window.__wdSent = window.__wdSent || [];
+        var ok = m.t === 'set' || m.t === 'hold' || m.t === 'pad';
+        if (ok && SIM.some(function (s) { return s.k === m.k; })) vals[m.k] = m.v;
+        if (m.t === 'wifi') {
+          sent.push(JSON.stringify({ t: m.t, n: m.n, k: m.k }));
+          ok = PORTALS.includes(m.k) && Array.isArray(m.v) && m.v.length === 2 && typeof m.v[0] === 'string' &&
+            new TextEncoder().encode(m.v[0]).length > 0 && new TextEncoder().encode(m.v[0]).length <= 32 &&
+            typeof m.v[1] === 'string' && (!m.v[1] || /^[\x20-\x7e]{8,63}$/.test(m.v[1]));
+        } else sent.push(String(d));
+        if (m.n) setTimeout(function () { emit({ t: 'ack', n: m.n, ok: ok }); }, 0);
+      } catch (e) {}
     };
     this.close = function () { clearInterval(self._timer); self.readyState = 3; if (self.onclose) self.onclose({}); };
   }

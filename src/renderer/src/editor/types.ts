@@ -27,7 +27,7 @@ export interface EditorExtraProps {
   /** Pro: открыть файл на строке (переход к определению, ссылки). Путь — как в индексе символов. */
   onOpenLocation?: (loc: { path: string; line: number; column?: number }) => void | Promise<void>
   /** Pro: применить переименование — записать тексты файлов на диск и обновить вкладки. */
-  onApplyEdits?: (files: { path: string; text: string }[]) => Promise<void>
+  onApplyEdits?: (files: { path: string; text: string; previous: string; previousDisk: string }[]) => Promise<void>
 }
 
 /** Отладка в Pro-режиме: точки останова текущего файла и строка остановки. Без него поля слева работают только для проблем сборки. */

@@ -17,6 +17,7 @@ export interface ScanResult {
   problems: ScanProblem[]
   /** Номера строк (с 0), которые начинаются внутри блочного комментария. */
   commentContinuationLines: Set<number>
+  rawLiteralLines: Set<number>
 }
 
 const OPEN: Record<string, string> = { '(': ')', '[': ']', '{': '}' }
@@ -51,6 +52,9 @@ export function scan(text: string): ScanResult {
   const out: string[] = new Array(n)
   const problems: ScanProblem[] = []
   const commentContinuationLines = new Set<number>()
+  const rawLiteralLines = new Set<number>()
+  let rawLine = 0
+  let rawLineStart = 0
   const stack: { ch: string; at: number }[] = []
   let bracketsBroken = false
   // Условная компиляция может законно давать «несбалансированные» скобки — тогда скобки не проверяем.
@@ -98,13 +102,22 @@ export function scan(text: string): ScanResult {
     }
 
     // сырая строка R"delim( ... )delim"
-    if (c === 'R' && next === '"' && !/\w/.test(text[i - 1] ?? ' ')) {
-      const open = text.indexOf('(', i + 2)
-      const delim = open > 0 && open - (i + 2) <= 16 ? text.slice(i + 2, open) : null
+    const rawPrefix = (c === 'R' || c === 'u' || c === 'U' || c === 'L') && !/\w/.test(text[i - 1] ?? ' ')
+      ? /^(?:u8|u|U|L)?R"/.exec(text.slice(i, i + 4))?.[0] : undefined
+    if (rawPrefix) {
+      const prefixEnd = i + rawPrefix.length
+      const open = text.indexOf('(', prefixEnd)
+      const delim = open > 0 && open - prefixEnd <= 16 ? text.slice(prefixEnd, open) : null
       if (delim !== null && !/[\s)\\"]/.test(delim)) {
         const endIdx = text.indexOf(')' + delim + '"', open + 1)
         const stop = endIdx < 0 ? n : endIdx + delim.length + 2
-        for (let k = i; k < stop; k++) out[k] = blank(text[k])
+        for (let k = rawLineStart; k < i; k++) if (text[k] === '\n') rawLine++
+        rawLiteralLines.add(rawLine)
+        for (let k = i; k < stop; k++) {
+          out[k] = blank(text[k])
+          if (text[k] === '\n') rawLiteralLines.add(++rawLine)
+        }
+        rawLineStart = stop
         i = stop
         continue
       }
@@ -186,7 +199,7 @@ export function scan(text: string): ScanResult {
     }
   }
   problems.sort((a, b) => a.start - b.start)
-  return { masked: out.join(''), problems, commentContinuationLines }
+  return { masked: out.join(''), problems, commentContinuationLines, rawLiteralLines }
 }
 
 /** Находится ли конец текста внутри комментария или строки (для подавления автодополнения). */

@@ -1,6 +1,11 @@
+import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { OpenOcdProgrammer } from './programmer'
+import type { Probe } from '../interfaces'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { baseArgs, eraseArgs, formatOf, gdbServerArgs, missingScripts, pickTarget, probeCheckArgs, programArgs, tclPath } from './args'
+import { knownTarget, baseArgs, eraseArgs, formatOf, gdbServerArgs, pickTarget, probeCheckArgs, programArgs, tclPath } from './args'
 import { PRO_PRESETS, defaultProject } from '../project/presets'
 
 const T = { target: 'target/stm32f1x.cfg' }
@@ -37,7 +42,12 @@ test('формат файла', () => {
 })
 
 test('стирание, GDB-сервер, проверка подключения', () => {
-  assert.deepEqual(eraseArgs(T).slice(-6), ['-c', 'reset halt', '-c', 'flash erase_sector 0 0 last', '-c', 'exit'])
+  const erase = eraseArgs(T).slice(-6)
+  assert.deepEqual([erase[1], erase[5]], ['reset halt', 'exit'])
+  assert.match(erase[3], /foreach bank \[flash list\]/)
+  assert.match(erase[3], /dict get \$bank target/)
+  assert.match(erase[3], /foreach bank \$banks \{ flash erase_sector \$bank 0 last \}/)
+  assert.match(erase[3], /echo AVRIDE_FLASH_ERASED/)
   assert.deepEqual(gdbServerArgs(T, 50123).slice(-6), ['-c', 'gdb_port 50123', '-c', 'telnet_port disabled', '-c', 'tcl_port disabled'])
   assert.deepEqual(probeCheckArgs(T).slice(-6), ['-c', 'init', '-c', 'targets', '-c', 'exit'])
 })
@@ -63,11 +73,64 @@ test('основа для J-Link и CMSIS-DAP: интерфейс и SWD по т
   assert.equal(programArgs({ ...T, programmer: 'jlink', file: 'a.elf' }).at(-1), 'program {a.elf} verify reset exit')
 })
 
-test('проверка файлов в папке scripts OpenOCD: интерфейс и цель', () => {
-  const has = new Set(['C:/o/scripts/interface/stlink.cfg', 'C:/o/scripts/target/stm32f1x.cfg'])
-  const ex = (p: string): boolean => has.has(p)
-  assert.deepEqual(missingScripts('C:\\o\\scripts', 'stlink', 'target/stm32f1x.cfg', ex), [])
-  assert.deepEqual(missingScripts('C:\\o\\scripts', 'jlink', 'target/stm32f1x.cfg', ex), ['interface/jlink.cfg'])
-  assert.deepEqual(missingScripts('C:/o/scripts/', 'cmsis-dap', 'target/stm32h7x.cfg', ex), ['interface/cmsis-dap.cfg', 'target/stm32h7x.cfg'])
-  assert.deepEqual(missingScripts(undefined, 'jlink', 'target/x.cfg', ex), [], 'папка не найдена — OpenOCD ищет сам')
+test('допускаются только штатные цели STM32', () => {
+  assert.equal(knownTarget('stm32f1x.cfg'), 'target/stm32f1x.cfg')
+  assert.equal(knownTarget('target/../stm32f1x.cfg'), null)
+  assert.equal(knownTarget('target/other.cfg'), null)
+})
+
+test('проверяем наличие штатных скриптов и однозначный выбор адаптера до запуска', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'avride-openocd-'))
+  try {
+    const scripts = join(root, 'scripts')
+    const bin = join(root, 'bin')
+    await mkdir(bin)
+    const exe = join(bin, 'OpenOCD.exe')
+    const a: Probe = { id: 'a', name: 'ST-Link A', kind: 'stlink', driver: 'ok' }
+    const b: Probe = { ...a, id: 'b', name: 'ST-Link B' }
+    let probes = [a, b]
+    const programmer = new OpenOcdProgrammer(() => exe, async () => probes)
+    const ctx = { root, project: defaultProject('Test', PRO_PRESETS[0]), configuration: 'Debug' }
+    await assert.rejects(programmer.prepare(ctx, a, {}), /несколько программаторов/)
+    probes = [a]
+    await assert.rejects(programmer.prepare(ctx, a, {}), /файлов настроек/)
+    await mkdir(join(scripts, 'interface'), { recursive: true })
+    await mkdir(join(scripts, 'target'))
+    const iface = join(scripts, 'interface', 'stlink.cfg')
+    const target = join(scripts, 'target', 'stm32f1x.cfg')
+    await writeFile(iface, '# интерфейс')
+    await writeFile(target, '# цель')
+    const { base } = await programmer.prepare(ctx, a, {})
+    assert.equal(base.interfaceFile, await realpath(iface))
+    assert.equal(base.target, await realpath(target))
+    const file = join(root, 'app.elf')
+    await writeFile(file, 'прошивка')
+    await assert.rejects(programmer.flash(ctx, a, { file }), /серийного номера/)
+    await assert.rejects(programmer.erase(ctx, a, { mass: true }), /серийного номера/)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('запись и стирание проверяют DEV_ID и Flash в том же сеансе', async () => {
+  const { chipIdentityFor, CHIP_MATCH } = await import('./args')
+  const { defaultProject, presetByChip } = await import('../project/presets')
+  const f411 = chipIdentityFor(defaultProject('F411', presetByChip('STM32F411RET6')!))
+  const f401 = chipIdentityFor(defaultProject('F401', presetByChip('STM32F401RET6')!))
+  assert.equal(f411.devId, 0x431)
+  assert.equal(f401.devId, 0x433)
+  assert.equal(f411.flashKB, 512)
+  const base = { target: 'target/stm32f4x.cfg' }
+  const flash = programArgs({ ...base, file: 'test.elf', chipIdentity: f411 }).find((arg) => arg.includes('program test') || arg.includes('program {test'))!
+  const erase = eraseArgs(base, f411).find((arg) => arg.includes('flash erase_sector'))!
+  for (const command of [flash, erase]) assert.match(command, /read_memory 0xe0042000 32 1[\s\S]+read_memory 0x1fff7a22 16 1[\s\S]+!= 0x431/)
+  assert.ok(flash.indexOf(CHIP_MATCH) < flash.indexOf('program {test'))
+  assert.ok(erase.indexOf(CHIP_MATCH) < erase.indexOf('flash erase_sector'))
+})
+
+test('серийный номер ищется только у программаторов указанного типа', async () => {
+  const { selectProbe } = await import('./probes')
+  const stlink = { kind: 'stlink' as const, id: 'SAME', serial: 'SAME', name: 'ST-Link', driver: 'ok' as const }
+  const cmsis = { ...stlink, kind: 'cmsis-dap' as const, name: 'CMSIS-DAP' }
+  assert.equal(selectProbe([stlink, cmsis], 'cmsis-dap', 'SAME'), cmsis)
+  assert.equal(selectProbe([stlink], 'cmsis-dap', 'SAME'), null)
+  assert.equal(selectProbe([cmsis, cmsis], 'cmsis-dap', 'SAME'), null)
 })

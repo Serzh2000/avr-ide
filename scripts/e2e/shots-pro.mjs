@@ -1,3 +1,4 @@
+import { fakeOpenOcd } from './fakes/arm-tools.mjs'
 // Снимки экранов Профессионального режима (STM32) на имитаторах OpenOCD/GDB и ST-Link: обе темы, ширины 1280 и 760.
 //   node scripts/e2e/shots-pro.mjs <папка-вывода> [--widths 1280,760] [--themes dark,light]
 // Ни одна команда не касается железа; компилятора ARM в среде нет (AVRIDE_PRO_GCC=none) — карточка «Установить компилятор» показывается как есть.
@@ -44,7 +45,7 @@ const app = await launch({
   projects: ['ProShot'],
   env: {
     AVRIDE_PRO_GCC: 'none',
-    AVRIDE_PRO_OPENOCD: join(FAKES, 'fake-openocd.mjs'),
+    AVRIDE_PRO_OPENOCD: fakeOpenOcd(WORK),
     AVRIDE_PRO_GDB: join(FAKES, 'fake-gdb.mjs'),
     AVRIDE_PRO_PROBES: JSON.stringify([{ id: '066DFF485054877267163321', kind: 'stlink', name: 'ST-Link V2-1', serial: '066DFF485054877267163321', driver: 'ok', vcp: true }]),
     AVRIDE_FAKE_LOG: LOG,

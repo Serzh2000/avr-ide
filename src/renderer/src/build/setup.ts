@@ -31,7 +31,7 @@ export async function installBaseCores(ids: string[], addEspUrls: boolean): Prom
   useSetup.setState({ running: true, steps, error: null })
   let good = true
   patch('index', 'run')
-  const idx = await b.run(needEsp ? window.api.cli.addEspUrls() : window.api.cli.updateIndex(), 'index-update', steps[0].label)
+  const idx = await b.run(() => needEsp ? window.api.cli.addEspUrls() : window.api.cli.updateIndex(), 'index-update', steps[0].label)
   if (!idx || idx.code !== 0) {
     patch('index', 'fail')
     useSetup.setState({ error: idx?.cancelled ? 'Установка отменена.' : 'Не удалось обновить индекс плат. Проверьте подключение к интернету.' })
@@ -40,7 +40,7 @@ export async function installBaseCores(ids: string[], addEspUrls: boolean): Prom
     patch('index', 'ok')
     for (const id of ids) {
       patch(id, 'run')
-      const d = await useBuild.getState().run(window.api.cli.installCore(id), 'core-install', `Установка ${id}`)
+      const d = await useBuild.getState().run(() => window.api.cli.installCore(id), 'core-install', `Установка ${id}`)
       if (!d || d.code !== 0) {
         patch(id, 'fail')
         useSetup.setState({ error: d?.cancelled ? 'Установка отменена.' : `Не удалось установить ${id}. Подробности — во вкладке «Вывод».` })

@@ -101,15 +101,19 @@ export default function GithubLibs(): ReactNode {
     setResult(null)
     showBottom('output')
     const [owner, repo] = e.id.split('/')
-    await run(window.api.libsource.install(owner, repo, kind, ref), 'lib-install', `Установка ${e.id} с GitHub`)
+    await run(() => window.api.libsource.install(owner, repo, kind, ref), 'lib-install', `Установка ${e.id} с GitHub`)
     setTarget('')
   }
 
   const installDeps = async (names: string[]): Promise<void> => {
     showBottom('output')
-    await run(window.api.libsource.installDeps(names), 'lib-install', 'Установка зависимостей')
-    // Обновим вывод «что ещё не хватает»
-    if (result) setResult({ ...result, depends: result.depends.map((d) => (names.includes(d.name) ? { ...d, installed: true } : d)) })
+    await run(() => window.api.libsource.installDeps(names), 'lib-install', 'Установка зависимостей')
+    const installed = await window.api.cli.installedLibs()
+    if (!installed.ok) { useUi.getState().notify(installed.error, { kind: 'error' }); return }
+    const have = new Set(installed.data.map((lib) => lib.name.toLowerCase()))
+    if (result && useGh.getState().lastResult === result) {
+      setResult({ ...result, depends: result.depends.map((d) => ({ ...d, installed: have.has(d.name.toLowerCase()) })) })
+    }
   }
 
   const addCustom = async (): Promise<void> => {

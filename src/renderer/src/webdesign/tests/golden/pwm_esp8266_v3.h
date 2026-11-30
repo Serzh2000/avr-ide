@@ -11,15 +11,20 @@
   #include <ESPAsyncTCP.h>
 #endif
 #include <ESPAsyncWebServer.h>
+#include <atomic>
+#include <errno.h>
+#include <limits.h>
 
 #define WD_PORT 80
 #define WD_WS_PATH "/ws"
 #define WD_UPDATE_MS 200UL
 #define WD_ANALOG_DEADBAND 2
+#define WD_COMMAND_BYTES 512
+#define WD_HOLD_TIMEOUT_MS 900UL
 static const char WD_SSID[] = "";
 static const char WD_PASS[] = "";
 static const char WD_AP_SSID[] = "ESP-Web";
-static const char WD_AP_PASS[] = "";
+static const char WD_AP_PASS[] = "test-panel-5678";
 static const char WD_HOSTNAME[] = "esp-web";
 
 // Страница целиком (HTML+CSS+JS) лежит во флеше.
@@ -93,7 +98,7 @@ h4{font-size:1.05em;line-height:1.35}
 <script>
 (function () {
   'use strict';
-  var CFG = {"ws":"/ws","rc":5000,"tx":{"online":"Онлайн","offline":"Нет связи","connecting":"Подключение…","on":"Вкл","off":"Выкл","needSsid":"Введите имя сети","sent":"Отправлено на устройство","noconn":"Нет связи с устройством","otaNoFile":"Выберите файл","otaOk":"Загружено, устройство перезапускается","otaErr":"Ошибка загрузки"},"pg":["main"],"b":[{"i":"b_dim","t":"slider","k":"gpio4","in":1,"out":0,"min":0,"max":255},{"i":"b_adc","t":"gauge","k":"gpio17","in":0,"out":1,"d":0,"min":0,"max":100}]};
+  var CFG = {"ws":"/ws","commandBytes":512,"rc":5000,"tx":{"online":"Онлайн","offline":"Нет связи","connecting":"Подключение…","on":"Вкл","off":"Выкл","needSsid":"Введите имя сети","sent":"Отправлено на устройство","noconn":"Нет связи с устройством","otaNoFile":"Выберите файл","otaOk":"Загружено, устройство перезапускается","otaErr":"Ошибка загрузки","tooLong":"Слишком длинный текст. Сократите его.","applied":"Устройство приняло значение","rejected":"Устройство отклонило команду","busy":"Устройство занято. Повторите ввод.","noReply":"Устройство не подтвердило изменение"},"pg":["main"],"b":[{"i":"b_dim","t":"slider","k":"gpio4","in":1,"out":1,"min":0,"max":255},{"i":"b_adc","t":"gauge","k":"gpio17","in":0,"out":1,"d":0,"min":0,"max":100}]};
   var tx = CFG.tx;
   var root = document.documentElement;
   var q = function (s, r) { return (r || document).querySelector(s); };
@@ -125,19 +130,21 @@ h4{font-size:1.05em;line-height:1.35}
   function cv(c, v) { return c.num ? Number(v) : v; }
   function throttle(fn, ms) {
     var last = 0, tm = 0, pend;
-    return function (v) {
+    function sendThrottled(v) {
       var now = Date.now();
       clearTimeout(tm);
       if (now - last >= ms) { last = now; fn(v); }
       else { pend = v; tm = setTimeout(function () { last = Date.now(); fn(pend); }, ms - (now - last)); }
-    };
+    }
+    sendThrottled.cancel = function () { clearTimeout(tm); pend = undefined; last = 0; };
+    return sendThrottled;
   }
 
   /* ---------- WebSocket ---------- */
   var H = Object.create(null);
   function on(k, fn) { if (!k) return; (H[k] = H[k] || []).push(fn); }
   function emit(k, v, st) { var l = H[k]; if (l) for (var i = 0; i < l.length; i++) l[i](v, st); }
-  var ws = null, isOpen = false, delay = 500;
+  var ws = null, isOpen = false, delay = 500, serial = 0, acks = Object.create(null);
   function setStatus(s) {
     var el = document.getElementById('wd-status');
     if (!el) return;
@@ -145,9 +152,24 @@ h4{font-size:1.05em;line-height:1.35}
     var sp = q('span', el);
     if (sp) sp.textContent = tx[s];
   }
-  function send(k, v) {
-    if (!k || !ws || !isOpen) return false;
-    try { ws.send(JSON.stringify({ t: 'set', k: k, v: v })); return true; } catch (e) { return false; }
+  function send(k, v, hold, done) {
+    return transmit(hold ? 'hold' : 'set', k, v, done);
+  }
+  function transmit(t, k, v, done) {
+    var n = done ? ++serial : 0;
+    var body = JSON.stringify({ t: t, n: n, k: k, v: v });
+    if (new TextEncoder().encode(body).length > CFG.commandBytes) { if (done) done(tx.tooLong); return false; }
+    if (!k || !ws || !isOpen) { if (done) done(tx.noconn); return false; }
+    try { ws.send(body); } catch (e) { if (done) done(tx.noconn); return false; }
+    if (done) acks[n] = { done: done, timer: setTimeout(function () { finish(n, tx.noReply); }, 3000) };
+    return true;
+  }
+  function finish(n, message) {
+    var pending = acks[n];
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    delete acks[n];
+    pending.done(message);
   }
   function retry() { setTimeout(connect, delay); delay = Math.min(delay * 2, CFG.rc); }
   function connect() {
@@ -155,7 +177,12 @@ h4{font-size:1.05em;line-height:1.35}
     try { ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + CFG.ws); }
     catch (e) { setStatus('offline'); retry(); return; }
     ws.onopen = function () { isOpen = true; delay = 500; setStatus('online'); };
-    ws.onclose = function () { isOpen = false; setStatus('offline'); retry(); };
+    ws.onclose = function () {
+      isOpen = false; setStatus('offline');
+      for (var n in acks) finish(n, tx.noconn);
+      document.dispatchEvent(new Event('wd-disconnect'));
+      retry();
+    };
     ws.onerror = function () { try { ws.close(); } catch (e) {} };
     ws.onmessage = function (ev) {
       var m;
@@ -164,6 +191,15 @@ h4{font-size:1.05em;line-height:1.35}
       if (m.t === 'state' && m.v && typeof m.v === 'object') {
         for (var k in m.v) if (Object.prototype.hasOwnProperty.call(m.v, k)) emit(k, m.v[k], true);
       } else if (m.t === 'set' && typeof m.k === 'string') emit(m.k, m.v, false);
+      else if (m.t === 'ack') {
+        var message = m.ok ? tx.applied : m.e === 'busy' ? tx.busy : tx.rejected;
+        if (m.n) finish(m.n, message);
+        else if (!m.ok) {
+          var status = document.getElementById('wd-status');
+          var detail = status && q('span', status);
+          if (detail) detail.textContent = message;
+        }
+      }
     };
   }
 
@@ -215,6 +251,20 @@ static const size_t WD_PAGE_LEN = sizeof(WD_PAGE) - 1;
 #define WD_UNUSED __attribute__((unused))
 
 static AsyncWebSocket wd_ws(WD_WS_PATH);
+static bool wd_authenticated(AsyncWebServerRequest* request) {
+  if (WD_AP_PASS[0] && request->authType() == AsyncAuthType::AUTH_BASIC && request->authenticate("avride", WD_AP_PASS, "AVR IDE")) return true;
+  request->requestAuthentication("AVR IDE", false);
+  return false;
+}
+static void wd_socketAccess(AsyncWebServerRequest* request, ArMiddlewareNext next) {
+  const auto* origin = request->getHeader("Origin");
+  const auto* host = request->getHeader("Host");
+  if (!origin || !host || origin->value() != String("http://") + host->value()) {
+    request->send(403);
+    return;
+  }
+  if (wd_authenticated(request)) next();
+}
 static AsyncWebServer wd_server(WD_PORT);
 static uint32_t wd_lastPoll = 0;
 
@@ -222,6 +272,20 @@ static uint32_t wd_lastPoll = 0;
 WD_UNUSED static String wd_json(bool v) { return String(v ? "true" : "false"); }
 WD_UNUSED static String wd_json(int v) { return String(v); }
 WD_UNUSED static String wd_json(long v) { return String(v); }
+WD_UNUSED static String wd_json(unsigned int v) { return String(v); }
+WD_UNUSED static String wd_json(unsigned long v) { return String(v); }
+WD_UNUSED static String wd_json(unsigned long long v) {
+  char digits[21];
+  char* p = digits + sizeof(digits);
+  *--p = '\0';
+  do { *--p = (char)('0' + v % 10); v /= 10; } while (v);
+  return String(p);
+}
+WD_UNUSED static String wd_json(long long v) {
+  if (v >= 0) return wd_json((unsigned long long)v);
+  return String("-") + wd_json(0ULL - (unsigned long long)v);
+}
+WD_UNUSED static String wd_json(double v) { return isfinite(v) ? String(v, 6) : String("null"); }
 WD_UNUSED static String wd_json(float v) {
   if (isnan(v) || isinf(v)) return String("null");
   return String(v, 3);
@@ -311,48 +375,206 @@ static String wd_state() {
   return s;
 }
 
-// ---- применение значения от страницы ----
-static void wd_apply(const String& key, const String& val) {
-  if (key == "gpio4") { wd_wr_4(val); }
+static void wd_release(uint32_t wd_now, uint32_t wd_client) {
+  (void)wd_now; (void)wd_client;
 }
 
-static void wd_onEvent(AsyncWebSocket* server, AsyncWebSocketClient* client, AwsEventType type, void* arg, uint8_t* data, size_t len) {
-  (void)server;
-  if (type == WS_EVT_CONNECT) {
-    client->text(wd_state());
-  } else if (type == WS_EVT_DATA) {
-    AwsFrameInfo* info = (AwsFrameInfo*)arg;
-    // принимаем только цельные сообщения одним кадром и ограниченного размера
-    if (info->final && info->index == 0 && info->len == len && len <= 512) {
-      String m;
-      m.reserve(len);
-      for (size_t i = 0; i < len; i++) m += (char)data[i];
-      String key, val;
-      if (wd_parse(m, key, val)) wd_apply(key, val);
+static bool wd_apply(const String& wd_key, const String& wd_val, uint32_t wd_client, uint32_t wd_at, bool wd_hold, bool wd_pad) {
+  (void)wd_key; (void)wd_val; (void)wd_client; (void)wd_at; (void)wd_hold; (void)wd_pad;
+  if (wd_hold && !wd_pad && wd_val != "true" && wd_val != "false") return false;
+  if (wd_key == "gpio4") {
+    if (wd_hold) return false;
+    wd_wr_4(wd_val); wd_send("gpio4", wd_out_4);
+    return true;
+  }
+  return false;
+}
+enum wd_Event : uint8_t { WD_CONNECT, WD_DISCONNECT, WD_COMMAND };
+struct wd_Frame {
+  wd_Event type;
+  uint32_t client;
+  uint32_t at;
+  char body[WD_COMMAND_BYTES + 1];
+};
+
+// Сетевые события записывают кадры, а wdLoop() читает только опубликованные кадры.
+static const uint8_t WD_QUEUE_SIZE = 8;
+static wd_Frame wd_queue[WD_QUEUE_SIZE];
+static std::atomic<uint8_t> wd_head(0), wd_tail(0);
+#if defined(ESP32)
+static std::atomic_flag wd_writer = ATOMIC_FLAG_INIT;
+#endif
+
+static bool wd_enqueue(wd_Event wd_type, uint32_t wd_client, const uint8_t* wd_data = nullptr, size_t wd_len = 0) {
+#if defined(ESP32)
+  // Отключение может прийти во время очистки клиентов из основного цикла.
+  if (wd_writer.test_and_set(std::memory_order_acquire)) return false;
+#endif
+  uint8_t wd_headAt = wd_head.load(std::memory_order_relaxed);
+  uint8_t wd_next = (wd_headAt + 1) % WD_QUEUE_SIZE;
+  bool wd_space = wd_next != wd_tail.load(std::memory_order_acquire);
+  if (wd_space) {
+    wd_Frame& wd_frame = wd_queue[wd_headAt];
+    wd_frame.type = wd_type;
+    wd_frame.client = wd_client;
+    wd_frame.at = millis();
+    if (wd_len) memcpy(wd_frame.body, wd_data, wd_len);
+    wd_frame.body[wd_len] = '\0';
+    wd_head.store(wd_next, std::memory_order_release);
+  }
+#if defined(ESP32)
+  wd_writer.clear(std::memory_order_release);
+#endif
+  return wd_space;
+}
+
+static unsigned long wd_sequence(const char* data, size_t len) {
+  const char* end = data + len;
+  const char* n = data;
+  while (end - n > 4 && memcmp(n, "\"n\":", 4) != 0 && *n != '}') ++n;
+  if (end - n <= 4 || *n == '}') return 0;
+  n += 4;
+  unsigned long seq = 0;
+  while (n != end && *n >= '0' && *n <= '9') {
+    if (seq > 429496729UL || (seq == 429496729UL && *n > '5')) return 0;
+    seq = 10 * seq + (*n++ - '0');
+  }
+  return n != end && *n == ',' ? seq : 0;
+}
+
+static void wd_socketCapacity(AsyncWebServerRequest* request, ArMiddlewareNext next) {
+  if (wd_ws.count() >= DEFAULT_MAX_WS_CLIENTS) { request->send(503); return; }
+  next();
+}
+
+struct wd_Part { uint32_t client; size_t size; size_t total; uint8_t data[WD_COMMAND_BYTES]; };
+static wd_Part wd_parts[DEFAULT_MAX_WS_CLIENTS];
+#if defined(ESP32)
+static portMUX_TYPE wd_partsLock = portMUX_INITIALIZER_UNLOCKED;
+#endif
+static size_t wd_assemble(uint32_t client, const AwsFrameInfo* info, const uint8_t* data, size_t len, uint8_t* result) {
+  wd_Part* part = nullptr;
+  wd_Part* freeSlot = nullptr;
+  for (auto& slot : wd_parts) {
+    if (slot.client == client) { part = &slot; break; }
+    if (!slot.client && !freeSlot) freeSlot = &slot;
+  }
+  const size_t invalid = WD_COMMAND_BYTES + 1;
+  if (!info || !info->final || info->opcode != WS_TEXT || !info->len || info->len > WD_COMMAND_BYTES ||
+      !len || info->index > info->len || len > info->len - info->index || memchr(data, 0, len)) {
+    if (part) part->client = 0;
+    return invalid;
+  }
+  if (!info->index && info->len == len) {
+    if (part) part->client = 0;
+    memcpy(result, data, len);
+    return len;
+  }
+  if (!info->index) {
+    if (!part) part = freeSlot;
+    if (!part) return invalid;
+    part->client = client;
+    part->size = 0;
+    part->total = info->len;
+  }
+  if (!part || part->size != info->index || part->total != info->len) {
+    if (part) part->client = 0;
+    return invalid;
+  }
+  memcpy(part->data + part->size, data, len);
+  part->size += len;
+  if (part->size < part->total) return 0;
+  memcpy(result, part->data, part->size);
+  part->client = 0;
+  return part->size;
+}
+
+static void wd_onEvent(AsyncWebSocket*, AsyncWebSocketClient* wd_client, AwsEventType wd_type, void* wd_arg, uint8_t* wd_data, size_t wd_len) {
+  const uint32_t id = wd_client->id();
+  if (wd_type == WS_EVT_CONNECT) {
+    if (wd_ws.count() > DEFAULT_MAX_WS_CLIENTS || !wd_enqueue(WD_CONNECT, id)) { wd_client->close(); return; }
+    wd_client->setCloseClientOnQueueFull(true);
+  } else if (wd_type == WS_EVT_DISCONNECT) {
+#if defined(ESP32)
+    portENTER_CRITICAL(&wd_partsLock);
+#endif
+    for (auto& slot : wd_parts) if (slot.client == id) slot.client = 0;
+#if defined(ESP32)
+    portEXIT_CRITICAL(&wd_partsLock);
+#endif
+    wd_enqueue(WD_DISCONNECT, id);
+  } else if (wd_type == WS_EVT_DATA) {
+    uint8_t command[WD_COMMAND_BYTES];
+#if defined(ESP32)
+    portENTER_CRITICAL(&wd_partsLock);
+#endif
+    const size_t size = wd_assemble(id, (const AwsFrameInfo*)wd_arg, wd_data, wd_len, command);
+#if defined(ESP32)
+    portEXIT_CRITICAL(&wd_partsLock);
+#endif
+    if (size == 0) return;
+    if (size > WD_COMMAND_BYTES) {
+      wd_client->text("{\"t\":\"ack\",\"n\":0,\"ok\":false,\"e\":\"invalid\"}");
+    } else if (!wd_enqueue(WD_COMMAND, id, command, size)) {
+      char reply[80];
+      snprintf(reply, sizeof(reply), "{\"t\":\"ack\",\"n\":%lu,\"ok\":false,\"e\":\"busy\"}",
+        wd_sequence((const char*)command, size));
+      wd_client->text(reply);
     }
   }
+}
+
+static void wd_ack(uint32_t wd_client, unsigned long wd_seq, bool wd_ok) {
+  if (!wd_seq && wd_ok) return;
+  String wd_reply = F("{\"t\":\"ack\",\"n\":");
+  wd_reply += String(wd_seq);
+  wd_reply += wd_ok ? F(",\"ok\":true}") : F(",\"ok\":false,\"e\":\"rejected\"}");
+  wd_ws.text(wd_client, wd_reply);
+}
+static void wd_dispatch() {
+  // Ограничиваем объём работы за один проход, даже если клиенты шлют команды без пауз.
+  for (uint8_t wd_i = 0; wd_i < WD_QUEUE_SIZE; wd_i++) {
+    uint8_t wd_index = wd_tail.load(std::memory_order_relaxed);
+    if (wd_index == wd_head.load(std::memory_order_acquire)) break;
+    const wd_Frame wd_frame = wd_queue[wd_index];
+    wd_tail.store((wd_index + 1) % WD_QUEUE_SIZE, std::memory_order_release);
+    uint32_t wd_now = millis();
+    if (wd_frame.type == WD_DISCONNECT) {
+      wd_release(wd_now, wd_frame.client);
+    } else if (wd_frame.type == WD_CONNECT) {
+      if (wd_ws.hasClient(wd_frame.client)) wd_ws.text(wd_frame.client, wd_state());
+    } else if (wd_ws.hasClient(wd_frame.client)) {
+      String wd_message(wd_frame.body), wd_key, wd_value;
+      bool wd_hold = wd_message.startsWith("{\"t\":\"hold\",");
+      bool wd_pad = wd_message.startsWith("{\"t\":\"pad\",");
+      bool wd_set = wd_message.startsWith("{\"t\":\"set\",");
+      unsigned long wd_seq = wd_sequence(wd_message.c_str(), wd_message.length());
+      bool wd_ok = wd_message.startsWith("{\"t\":\"wifi\",") ? false :
+        (wd_set || ((wd_hold || wd_pad) && wd_now - wd_frame.at < WD_HOLD_TIMEOUT_MS)) &&
+        wd_parse(wd_message, wd_key, wd_value) && wd_apply(wd_key, wd_value, wd_frame.client, wd_frame.at, wd_hold || wd_pad, wd_pad);
+      wd_ack(wd_frame.client, wd_seq, wd_ok);
+    }
+  }
+  wd_release(millis(), 0);
 }
 
 // ---- предыдущие значения для отправки только изменений ----
 static int wd_prev_gpio17 = -1;
 
-void wdBegin() {
-  pinMode(4, OUTPUT);
-  // WiFi
-  WiFi.mode(WIFI_STA);
-  WiFi.hostname(WD_HOSTNAME);
-  WiFi.begin(WD_SSID, WD_PASS);
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000UL) delay(250);
-  if (WiFi.status() != WL_CONNECTED) {
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP(WD_AP_SSID);
-  }
+static bool wd_serverStarted = false;
+static void wd_startServer() {
+  if (wd_serverStarted) return;
+  wd_serverStarted = true;
   Serial.print(F("[web] http://"));
-  Serial.println(WiFi.getMode() == WIFI_AP ? WiFi.softAPIP() : WiFi.localIP());
+  Serial.print(WiFi.getMode() == WIFI_AP ? WiFi.softAPIP() : WiFi.localIP());
+  if (WD_PORT != 80) { Serial.print(':'); Serial.print(WD_PORT); }
+  Serial.println();
   wd_ws.onEvent(wd_onEvent);
+  wd_ws.addMiddleware(wd_socketAccess);
+  wd_ws.addMiddleware(wd_socketCapacity);
   wd_server.addHandler(&wd_ws);
   wd_server.on("/", HTTP_GET, [](AsyncWebServerRequest* request) {
+    if (!wd_authenticated(request)) return;
     request->send(200, "text/html", (const uint8_t*)WD_PAGE, WD_PAGE_LEN);
   });
   wd_server.on("/favicon.ico", HTTP_GET, [](AsyncWebServerRequest* request) { request->send(204); });
@@ -360,8 +582,25 @@ void wdBegin() {
   wd_server.begin();
 }
 
+void wdBegin() {
+  analogWriteRange(1023);
+  pinMode(4, OUTPUT);
+  // WiFi
+  WiFi.mode(WIFI_STA);
+  WiFi.hostname(WD_HOSTNAME);
+  if (WD_SSID[0]) WiFi.begin(WD_SSID, WD_PASS);
+  uint32_t wd_wifiStart = millis();
+  while (WD_SSID[0] && WiFi.status() != WL_CONNECTED && millis() - wd_wifiStart < 15000UL) delay(250);
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+  if (WiFi.localIP() != IPAddress(0, 0, 0, 0)) wd_startServer();
+}
+
 void wdLoop() {
-  wd_ws.cleanupClients();
+  if (!wd_serverStarted && WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0)) wd_startServer();
+  if (!wd_serverStarted) return;
+  wd_dispatch();
   uint32_t now = millis();
   if (now - wd_lastPoll < WD_UPDATE_MS) return;
   wd_lastPoll = now;

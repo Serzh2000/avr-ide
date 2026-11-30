@@ -1,7 +1,11 @@
 // Настройки приложения и список недавних проектов (JSON в userData).
 import { app } from 'electron'
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs'
+import { readFileSync } from 'fs'
 import { basename, join } from 'path'
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { setTimeout } from 'node:timers/promises'
+import { withFileLock } from './safe-file'
 import { isFqbn } from './sketchyaml'
 import type { RecentItem } from './types'
 
@@ -11,14 +15,13 @@ interface Persisted {
   recent: RecentItem[]
 }
 
-let data: Persisted | null = null
 const file = (): string => join(app.getPath('userData'), 'settings.json')
 
-function load(): Persisted {
-  if (data) return data
-  data = { cliPath: null, sketchbookDir: null, recent: [] }
+function load(strict = false): Persisted {
+  const data: Persisted = { cliPath: null, sketchbookDir: null, recent: [] }
   try {
-    const j = JSON.parse(readFileSync(file(), 'utf8')) as Partial<Persisted>
+    const j = JSON.parse(readFileSync(file(), 'utf8').replace(/^\uFEFF/, '')) as Partial<Persisted>
+    if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('Не удалось прочитать настройки IDE.')
     if (typeof j.cliPath === 'string') data.cliPath = j.cliPath
     if (typeof j.sketchbookDir === 'string') data.sketchbookDir = j.sketchbookDir
     if (Array.isArray(j.recent)) {
@@ -27,42 +30,62 @@ function load(): Persisted {
         .map((r) => ({ path: r.path, name: basename(r.path), lastOpened: r.lastOpened, ...(typeof r.fqbn === 'string' && isFqbn(r.fqbn) ? { fqbn: r.fqbn } : {}) }))
         .slice(0, 20)
     }
-  } catch { /* нет файла или он повреждён — работаем с настройками по умолчанию */ }
+  } catch (e) {
+    if (strict && (e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+  }
   return data
 }
 
-function save(): void {
-  try {
-    mkdirSync(app.getPath('userData'), { recursive: true })
-    writeFileSync(file(), JSON.stringify(load(), null, 2), 'utf8')
-  } catch { /* не критично */ }
+let pending: Promise<void> = Promise.resolve()
+
+function update(apply: (data: Persisted) => void): Promise<void> {
+  const save = async (): Promise<void> => {
+    await mkdir(app.getPath('userData'), { recursive: true })
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await withFileLock(file(), async (target) => {
+          const data = load(true)
+          apply(data)
+          const temp = join(app.getPath('userData'), '.avride-settings-' + randomUUID() + '.tmp')
+          try {
+            await writeFile(temp, JSON.stringify(data, null, 2), { flag: 'wx', mode: 0o600, flush: true })
+            await rename(temp, target)
+          } finally { await unlink(temp).catch(() => undefined) }
+        })
+        return
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'AVRIDE_BUSY' || attempt >= 20) throw e
+        await setTimeout(25 + Math.random() * 50)
+      }
+    }
+  }
+  const next = pending.then(save)
+  pending = next.catch(() => undefined)
+  return next
 }
 
 export const getCliPath = (): string | null => load().cliPath
-export function setCliPath(p: string | null): void { load().cliPath = p; save() }
+export const setCliPath = (p: string | null): Promise<void> => update((d) => { d.cliPath = p })
 
 export const defaultSketchbook = (): string => join(app.getPath('documents'), 'Arduino')
 export const getSketchbook = (): string => load().sketchbookDir ?? defaultSketchbook()
-export function setSketchbook(p: string): void { load().sketchbookDir = p; save() }
+export const setSketchbook = (p: string): Promise<void> => update((d) => { d.sketchbookDir = p })
 
 export function getRecent(): RecentItem[] {
-  return load().recent.filter((r) => existsSync(r.path))
+  return load().recent
 }
-/** Добавляет проект в начало списка; плата: переданная, иначе прежняя запись. */
-export function addRecent(path: string, fqbn?: string | null): void {
-  const d = load()
+
+export const addRecent = (path: string, fqbn?: string | null): Promise<void> => update((d) => {
   const prev = d.recent.find((r) => r.path === path)
   const board = fqbn ?? prev?.fqbn
   d.recent = [{ path, name: basename(path), lastOpened: Date.now(), ...(board ? { fqbn: board } : {}) }, ...d.recent.filter((r) => r.path !== path)].slice(0, 20)
-  save()
-}
-/** Запоминает плату проекта, не меняя порядок списка. */
-export function setRecentBoard(path: string, fqbn: string): void {
-  const r = load().recent.find((x) => x.path === path)
-  if (r) { r.fqbn = fqbn; save() }
-}
-export function removeRecent(path: string): void {
-  const d = load()
+})
+
+export const setRecentBoard = (path: string, fqbn: string): Promise<void> => update((d) => {
+  const recent = d.recent.find((r) => r.path === path)
+  if (recent) recent.fqbn = fqbn
+})
+
+export const removeRecent = (path: string): Promise<void> => update((d) => {
   d.recent = d.recent.filter((r) => r.path !== path)
-  save()
-}
+})

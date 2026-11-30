@@ -5,11 +5,11 @@ import './webdesigner.css'
 import { allBlocks, findBlock, generateCpp, generateSite, resolveWdProject, serializeProject, validate } from './core/index'
 import { Splitter, Select } from '../shell/kit'
 import { parseSketch } from '../uibuilder/sketch/parse'
-import { PAGE_SPECS } from '../uibuilder/sketch/integrate'
+import { isPageInclude, PAGE_SPECS } from '../uibuilder/sketch/integrate'
 import { PageInsertDialog } from '../shell/PageInsertDialog'
 import { PageLinkChip } from '../shell/PageLinkChip'
 import { guardWebHeader } from '../shell/pageGen'
-import { savePageJson, usePageLink } from '../shell/pageLink'
+import { savePageJson, syncPagePlatform, usePageLink, writePageHeader } from '../shell/pageLink'
 import { LeftPanel } from './Left'
 import { Preview, PreviewMode } from './Preview'
 import { Inspector } from './Inspector'
@@ -62,10 +62,10 @@ export default function WebDesigner({ host, fqbn }: { host?: UiBuilderHost; fqbn
 
   // Скетч разбирается на лету; «отложенное» значение не мешает набору текста в редакторе.
   const code = useDeferredValue(host?.sketchCode)
-  const sketch = useMemo(() => (code === undefined ? null : parseSketch(code)), [code])
+  const sketch = useMemo(() => (code === undefined ? null : parseSketch(code, boardPlatform)), [code, boardPlatform])
   // Платформа берётся из выбранной платы IDE
   useEffect(() => {
-    if (!loading && boardPlatform && boardPlatform !== project.platform) setPlatform(boardPlatform)
+    if (!loading && boardPlatform && boardPlatform !== project.platform) syncPagePlatform('web', () => setPlatform(boardPlatform))
   }, [boardPlatform, loading, project.platform, setPlatform])
 
   const out = useMemo(() => {
@@ -75,19 +75,20 @@ export default function WebDesigner({ host, fqbn }: { host?: UiBuilderHost; fqbn
     }
     const r = resolveWdProject(project, sketch)
     const site = generateSite(r.project)
-    const issues = [...validate(r.project, site), ...r.issues]
+    const issues = [...validate(r.project, site, false, fqbn), ...r.issues]
     const cpp = generateCpp(r.project, site)
     const errs = issues.filter((i) => i.severity === 'error').length
     return { site, issues, cpp, liveHeader: guardWebHeader(cpp.header, errs), sketchIssues: r.issues }
-  }, [project, sketch, standalone])
+  }, [project, sketch, standalone, fqbn])
   const portable = useMemo(() => publishing ? (standalone ? out.site.bundle : generateSite(project, true).bundle) : '', [out.site.bundle, project, publishing, standalone])
-  const files = useMemo(() => buildFiles(project, out.site, out.cpp), [project, out])
+  const blockedFirmware = out.issues.find((issue) => issue.code === 'wifi-portal' || issue.code === 'panel-password' || issue.code === 'pin-polarity' || issue.code === 'drive-pins')
+  const files = useMemo(() => buildFiles(project, out.site, blockedFirmware ? null : out.cpp), [project, out, blockedFirmware])
   const sketchCtx = useMemo<WdSketchCtx>(() => ({ host: standalone ? undefined : host, sketch: standalone ? null : sketch, issues: out.sketchIssues, standalone }), [host, sketch, out.sketchIssues, standalone])
   const selectedId = useWebDesigner((s) => s.selected)
   const selBlock = selectedId ? findBlock(project, selectedId) : null
   const selName = selBlock ? String((selBlock.props as unknown as Record<string, unknown>).label ?? selBlock.type) : ''
   const blockCount = allBlocks(project).length
-  const connected = !!sketch && sketch.includes.some((i) => i.header === PAGE_SPECS.web.header)
+  const connected = usePageLink((s) => s.web.connected)
   const wdHint = blockCount === 0 ? 'Проще всего начать с «Мастера» вверху — он проведёт по шагам'
     : !selBlock ? 'Шаг 2: кликните блок в превью, чтобы настроить его'
     : standalone ? 'Шаг 3: правьте свойства справа, готовое — «Размещение…»'
@@ -115,8 +116,10 @@ export default function WebDesigner({ host, fqbn }: { host?: UiBuilderHost; fqbn
   }
   /** «Обновить» в плашке: переписать web_generated.h и web_design.json, скетч не трогаем. */
   const refreshFiles = async (): Promise<void> => {
+    if (usePageLink.getState().web.headerOnly) { setInserting(true); return }
+    if (blockedFirmware) { useUi.getState().notify(blockedFirmware.message, { kind: 'error' }); return }
     if (!host || !await savePageJson(host.sketchDir, 'web', serializeProject(project))) return
-    const p = await host.writeFile(PAGE_SPECS.web.header, out.liveHeader)
+    const p = await writePageHeader(host.sketchDir, 'web', out.liveHeader)
     if (p && usePageLink.getState().root === host.sketchDir) usePageLink.getState().patch('web', { header: out.liveHeader })
   }
 
@@ -181,7 +184,7 @@ export default function WebDesigner({ host, fqbn }: { host?: UiBuilderHost; fqbn
             {view === 'theme' && <ThemePanel />}
             {view === 'page' && <PagePanel hardware={!standalone} />}
             {(view === 'html' || view === 'css' || view === 'js' || view === 'cpp') && (
-              <CodePanel kind={view} site={out.site} cpp={out.cpp} issues={out.issues} />
+              <CodePanel kind={view} site={out.site} cpp={blockedFirmware ? null : out.cpp} issues={out.issues} />
             )}
             {view === 'issues' && <IssuesPanel issues={out.issues} />}
             {view === 'json' && <JsonPanel project={project} />}
@@ -197,6 +200,7 @@ export default function WebDesigner({ host, fqbn }: { host?: UiBuilderHost; fqbn
           header={out.liveHeader}
           json={serializeProject(project)}
           errorCount={errs}
+          blockingError={blockedFirmware?.message}
           errorsSlot={out.issues.filter((i) => i.severity === 'error').slice(0, 4).map((i, n) => (
             <button key={n} className="wd-issue error clickable" style={{ textAlign: 'left', width: '100%' }} onClick={() => i.blockId && useWebDesigner.getState().select(i.blockId)}>✖ {i.message}</button>
           ))}

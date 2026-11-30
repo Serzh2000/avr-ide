@@ -26,5 +26,6 @@ export function setToolPath(tool: string, path: string | null): void {
 
 /** Единая точка поиска программы: locateTool('openocd'), locateTool('arm-none-eabi-gdb'), locateTool('arm-none-eabi-gcc'). */
 export function locateTool(tool: string): FoundTool | null {
+  if (tool === 'openocd' && process.env.AVRIDE_E2E === '1' && process.env.AVRIDE_PRO_NO_OPENOCD === '1') return null
   return findTool(tool, { custom: readToolPaths()[tool], userDataDir: app.getPath('userData') })
 }

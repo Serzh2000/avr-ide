@@ -33,8 +33,6 @@ jobs:
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Неверный тег: $TAG"; exit 1; }
           [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "Неверный run_id: $RUN_ID"; exit 1; }
-          notes="release-notes/$TAG.md"
-          [ -f "$notes" ] || { echo "Нет $notes"; exit 1; }
           # прогон должен быть успешной сборкой именно коммита тега
           git fetch --quiet --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG"
           tag_sha=$(git rev-parse "refs/tags/$TAG^{tag}") || { echo "Нужен аннотированный тег: $TAG"; exit 1; }
@@ -46,13 +44,27 @@ jobs:
           # Публичный SSH-ключ, которым подписываются релизы AVR IDE.
           printf '%s\n' 'Serzh2000@users.noreply.github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILrYvcUhRKcciw5FC5H38bFn9JqnrgVwt3wACFfIzqkZ' > "$RUNNER_TEMP/release-signers"
           git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/release-signers" verify-tag "$tag_sha"
+          version=${TAG#v}
+          package_version=$(git show "$sha:package.json" | jq -er '.version')
+          [ "$package_version" = "$version" ] || { echo "Версия package.json ($package_version) не совпадает с тегом $TAG"; exit 1; }
+          notes="$RUNNER_TEMP/release-notes.md"
+          git show "$sha:release-notes/$TAG.md" > "$notes"
+          [ -s "$notes" ] || { echo "Нет описания релиза для $TAG"; exit 1; }
           read -r head concl wf < <(gh run view "$RUN_ID" --json headSha,conclusion,workflowName --jq '[.headSha,.conclusion,.workflowName] | @tsv')
           [ "$head" = "$sha" ] && [ "$concl" = "success" ] && [ "$wf" = "Windows build" ] || { echo "Прогон $RUN_ID не подходит: $head $concl $wf, тег $sha"; exit 1; }
           gh run download "$RUN_ID" -n avr-ide-windows-x64-unsigned -D out
           cd out
-          for f in *.exe; do mv -- "$f" "${f// /.}"; done
-          sha256sum -- *.exe > SHA256SUMS.txt
+          installer="AVR.IDE-Setup-$version.exe"
+          portable="AVR.IDE-$version-portable.exe"
+          sources=ctags-5.8-arduino11-source.zip
+          mv -- "AVR IDE-Setup-$version.exe" "$installer"
+          mv -- "AVR IDE-$version-portable.exe" "$portable"
+          assets=("$installer" "$portable" "$sources" THIRD_PARTY.md)
+          for f in "${assets[@]}"; do
+            [ -s "$f" ] || { echo "В сборке отсутствует $f"; exit 1; }
+          done
+          sha256sum -- "${assets[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
           remote_tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha')
           [ "$remote_tag_sha" = "$tag_sha" ] || { echo "Тег изменился во время подготовки релиза: $TAG"; exit 1; }
-          gh release create "$TAG" --verify-tag --prerelease --title "AVR IDE ${TAG#v}" --notes-file "../$notes" -- *.exe SHA256SUMS.txt
+          gh release create "$TAG" --verify-tag --prerelease --title "AVR IDE $version" --notes-file "$notes" -- "${assets[@]}" SHA256SUMS.txt

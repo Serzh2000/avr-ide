@@ -49,14 +49,38 @@ jobs:
       - name: Build installer and portable
         run: npm run dist -- --publish never
 
+      # Отдельный пакет ESP32 требует подтверждения исходников dfu-util 0.11-arduino5.
+      - name: Prepare third-party notices
+        run: |
+          Copy-Item licenses/THIRD_PARTY.md release/THIRD_PARTY.md
+
+      - name: Fetch source for bundled ctags 5.8-arduino11
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: arduino/ctags
+          ref: abc8fca7499f44c725122881cd380a88c37abe0e
+          path: ctags-source
+          persist-credentials: false
+
+      - name: Package corresponding ctags source
+        run: |
+          $archive = Join-Path $PWD 'release/ctags-5.8-arduino11-source.zip'
+          git -C ctags-source archive --format=zip --prefix=ctags-5.8-arduino11/ --output=$archive HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Не удалось собрать архив исходников ctags' }
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: release/*.exe
+          subject-path: |
+            release/*.exe
+            release/ctags-5.8-arduino11-source.zip
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: avr-ide-windows-x64-unsigned
-          path: release/*.exe
+          path: |
+            release/*.exe
+            release/THIRD_PARTY.md
+            release/ctags-5.8-arduino11-source.zip
           if-no-files-found: error
           compression-level: 0

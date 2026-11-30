@@ -12,10 +12,12 @@ export interface CliStatus {
 }
 
 export interface PortInfo {
+  aliases?: string[]
   address: string
   label: string
   protocol: string
   boards: { name: string; fqbn?: string }[]
+  identification?: 'fresh' | 'stale' | 'unavailable' | 'not-requested'
 }
 
 export interface BoardEntry {

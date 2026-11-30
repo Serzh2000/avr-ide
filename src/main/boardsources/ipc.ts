@@ -3,6 +3,9 @@
 // Конфиг меняется ТОЛЬКО по явному действию пользователя (подтверждённый диалог в интерфейсе).
 import { ipcMain } from 'electron'
 import { readFile, stat } from 'fs/promises'
+import { arduinoDirectories } from '../cli/config-dirs'
+import { indexFileName } from '../cores/core'
+import { checkedPath } from '../files/safe-file'
 import { homedir } from 'os'
 import { join } from 'path'
 import { findCli, INSTALL_HELP } from '../cli/binary'
@@ -11,8 +14,9 @@ import type { CliResult } from '../cli/types'
 import { isCoreId, isQuery } from '../cli/validate'
 import { fetchBuffer, NetError } from '../libsource/net'
 import { catalog, forgetCustom, getCustom, rememberCustom } from './catalog'
-import { buildSourceViews, groupCores, parsePackageIndex, sameUrl, searchCatalog, urlKey, urlsFromConfigDump, validateSourceUrl } from './core'
+import { buildSourceViews, coreVersionFromSource, groupCores, parsePackageIndex, sameUrl, searchCatalog, urlKey, urlsFromConfigDump, validateSourceUrl } from './core'
 import { parseAdditionalUrls } from './ide2'
+import type { CoreIndexSource } from './core'
 import type { CoreSearchResult, CustomSource, Ide2Import, SourcesState, UrlCheck } from './types'
 
 const fail = (error: string, notFound = false): { ok: false; error: string; notFound?: boolean } => ({ ok: false, error, notFound })
@@ -30,10 +34,10 @@ let configPathCache: string | undefined
 async function readConfig(): Promise<{ urls: string[]; configPath?: string } | null> {
   const f = findCli()
   if (!f) return null
-  const r = await capture(f.path, ['config', 'dump', '--format', 'json'])
+  const r = await capture(f.path, ['config', 'dump', '--format', 'json'], undefined, 8000)
   if (r.code !== 0) return null
   if (!configPathCache) {
-    const v = await capture(f.path, ['config', 'dump', '--verbose'])
+    const v = await capture(f.path, ['config', 'dump', '--verbose'], undefined, 8000)
     const m = /Using config file:\s*(.+?\.ya?ml)/i.exec(stripAnsi(v.stdout + '\n' + v.stderr))
     if (m) configPathCache = m[1].trim()
   }
@@ -56,6 +60,38 @@ function parseSearch(raw: string): RawPlatform[] {
       installed: (p.installed_version ?? p.installed) as string | undefined
     }
   })
+}
+
+const OFFICIAL_URL = 'https://downloads.arduino.cc/packages/package_index.json'
+
+async function coreIndexes(bin: string, configured: string[]): Promise<CoreIndexSource[]> {
+  const { data } = await arduinoDirectories(bin)
+  if (!data) return []
+  const known = buildSourceViews(catalog, getCustom(), configured)
+  const result: CoreIndexSource[] = []
+  const urls = [OFFICIAL_URL, ...configured.filter((url) => !sameUrl(url, OFFICIAL_URL))]
+  for (const url of urls) {
+    const source = known.find((item) => sameUrl(url, item.url))
+    const builtin = sameUrl(url, OFFICIAL_URL)
+    const index: CoreIndexSource = { sourceId: builtin ? '_arduino' : source?.id ?? url, title: builtin ? 'Arduino (встроенный источник)' : source?.name ?? url, url, versions: null }
+    result.push(index)
+    try {
+      const path = await checkedPath(data, join(data, indexFileName(url)))
+      const info = await stat(path)
+      if (!info.isFile() || info.size > MAX_INDEX_BYTES) continue
+      const parsed = JSON.parse(await readFile(path, 'utf8')) as { packages?: { name: string; platforms?: { architecture: string; version: string }[] }[] }
+      if (!Array.isArray(parsed.packages)) continue
+      const versions = new Map<string, Set<string>>()
+      for (const p of parsed.packages) for (const platform of p.platforms ?? []) {
+        const id = p.name + ':' + platform.architecture
+        const values = versions.get(id) ?? new Set<string>()
+        values.add(platform.version)
+        versions.set(id, values)
+      }
+      index.versions = versions
+    } catch { /* По неполному набору индексов источник не подтверждаем. */ }
+  }
+  return result
 }
 
 function explainNet(e: unknown): string {
@@ -136,27 +172,63 @@ export function registerBoardSourcesIpc(): void {
     const cat = catalog.find((s) => sameUrl(s.url, v.url))
     const mine = checked.get(urlKey(v.url))
     if (!cat && !mine) return fail('Сначала проверьте адрес кнопкой «Проверить».')
-    if (!findCli()) return fail(INSTALL_HELP, true)
+    const cli = findCli()
+    if (!cli) return fail(INSTALL_HELP, true)
     const url = v.url
     return startAsyncOp(e.sender, 'index-update', async (ctx) => {
       const cur = await readConfig()
-      const had = !!cur?.urls.some((u) => sameUrl(u, url))
+      if (!cur) { ctx.log('stderr', 'Не удалось прочитать настройки источников.\n'); return 1 }
+      const had = !!cur.urls.some((u) => sameUrl(u, url))
       ctx.log('info', `Подключение источника плат: ${url}\n`)
+      const rollback = async (): Promise<void> => {
+        if (had) return
+        const r = await capture(cli.path, ['config', 'remove', 'board_manager.additional_urls', url], undefined, 8000)
+        const after = await readConfig()
+        if (after && !after.urls.some((item) => sameUrl(item, url))) {
+          ctx.log('info', 'Адрес убран из настроек.\n')
+        } else ctx.log('stderr', 'Не удалось подтвердить удаление адреса. Проверьте список источников.\n' + r.stderr)
+      }
       if (!had) {
         const c1 = await ctx.runCli(['config', 'add', 'board_manager.additional_urls', url])
-        if (c1 !== 0) return c1
+        if (c1 !== 0) { await rollback(); return c1 }
       }
       const c2 = await ctx.runCli(['core', 'update-index', '--no-color'])
-      if (c2 !== 0) {
-        if (!had) {
-          ctx.log('stderr', 'Не удалось обновить индекс — адрес убран из настроек, чтобы не мешать другим источникам.\n')
-          await ctx.runCli(['config', 'remove', 'board_manager.additional_urls', url])
-        }
+      if (c2 !== 0 || ctx.signal.aborted) {
+        await rollback()
         return c2
       }
+      let installed: number | null = 0
+      if (typeof installCore === 'string') {
+        try {
+          const config = await readConfig()
+          const { data } = await arduinoDirectories(cli.path, true)
+          if (!config || !data || !config.urls.some((value) => sameUrl(value, url))) throw new Error('Не удалось проверить источник ядра.')
+          const urls = [OFFICIAL_URL, ...config.urls.filter((value) => !sameUrl(value, OFFICIAL_URL))]
+          const names = urls.map(indexFileName)
+          if (new Set(names.map((name) => name.toLowerCase())).size !== names.length) throw new Error('У подключённых источников совпадают имена индексов.')
+          const indexes: unknown[] = []
+          let selected: unknown
+          for (let i = 0; i < urls.length; i++) {
+            ctx.signal.throwIfAborted()
+            const path = await checkedPath(data, join(data, names[i]))
+            const info = await stat(path)
+            if (!info.isFile() || info.size > MAX_INDEX_BYTES) throw new Error('Не удалось проверить индекс источника.')
+            const parsed: unknown = JSON.parse(await readFile(path, { encoding: 'utf8', signal: ctx.signal }))
+            if (sameUrl(urls[i], url)) selected = parsed
+            else indexes.push(parsed)
+          }
+          const version = coreVersionFromSource(installCore, selected, indexes)
+          ctx.signal.throwIfAborted()
+          installed = await ctx.runCli(['core', 'install', `${installCore}@${version}`, '--no-color'])
+        } catch (error) {
+          if (!ctx.signal.aborted) ctx.log('stderr', (error as Error).message + '\n')
+          await rollback()
+          return ctx.signal.aborted ? null : 1
+        }
+      }
+      if (ctx.signal.aborted) { await rollback(); return installed }
       if (!cat && mine) rememberCustom(mine)
-      if (typeof installCore === 'string') return ctx.runCli(['core', 'install', installCore, '--no-color'])
-      return 0
+      return installed
     })
   })
 
@@ -191,7 +263,8 @@ export function registerBoardSourcesIpc(): void {
     try { found = parseSearch(r.stdout) } catch { return fail('Не удалось разобрать ответ arduino-cli.') }
     const cfg = await readConfig()
     const configured = cfg?.urls ?? []
-    const groups = groupCores(found, catalog, getCustom())
+    const indexes = cfg ? await coreIndexes(f.path, configured) : []
+    const groups = groupCores(found, indexes)
     const have = new Set(found.map((x) => x.id))
     const hits = text
       ? searchCatalog(text, catalog, configured).filter((h) => !h.source.connected || h.source.cores.every((c) => !have.has(c.id)))

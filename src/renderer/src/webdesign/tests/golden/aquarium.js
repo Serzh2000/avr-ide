@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  var CFG = {"ws":"/ws","rc":5000,"tx":{"online":"Онлайн","offline":"Нет связи","connecting":"Подключение…","on":"Вкл","off":"Выкл","needSsid":"Введите имя сети","sent":"Отправлено на устройство","noconn":"Нет связи с устройством","otaNoFile":"Выберите файл","otaOk":"Загружено, устройство перезапускается","otaErr":"Ошибка загрузки"},"pg":["main"],"b":[{"i":"b_g_t","t":"gauge","k":"water_t","in":0,"out":1,"u":"°C","d":1,"min":18,"max":32},{"i":"b_g_ph","t":"gauge","k":"ph","in":0,"out":1,"d":1,"min":5,"max":9},{"i":"b_pr_lv","t":"progress","k":"level","in":0,"out":1,"u":"%","d":0,"min":0,"max":100},{"i":"b_s_tds","t":"sensor","k":"tds","in":0,"out":1,"u":"ppm","d":0},{"i":"b_in_h","t":"indicator","k":"heating","in":0,"out":1,"on":"греет","off":"ожидание"},{"i":"b_sw_l","t":"switch","k":"gpio16","in":1,"out":0},{"i":"b_sw_f","t":"switch","k":"gpio17","in":1,"out":0},{"i":"b_sw_a","t":"switch","k":"gpio18","in":1,"out":0},{"i":"b_sw_h","t":"switch","k":"gpio19","in":1,"out":0},{"i":"b_b_feed","t":"button","k":"feed","in":1,"out":0,"act":"send","val":"now"},{"i":"b_s_fed","t":"sensor","k":"fed_today","in":0,"out":1,"u":"раз","d":0},{"i":"b_sel_l","t":"select","k":"light_prog","in":1,"out":1},{"i":"b_ch","t":"chart","k":"water_t","in":0,"out":1,"u":"°C","d":1,"min":20,"max":30,"pts":90,"fill":1}]};
+  var CFG = {"ws":"/ws","commandBytes":512,"rc":5000,"tx":{"online":"Онлайн","offline":"Нет связи","connecting":"Подключение…","on":"Вкл","off":"Выкл","needSsid":"Введите имя сети","sent":"Отправлено на устройство","noconn":"Нет связи с устройством","otaNoFile":"Выберите файл","otaOk":"Загружено, устройство перезапускается","otaErr":"Ошибка загрузки","tooLong":"Слишком длинный текст. Сократите его.","applied":"Устройство приняло значение","rejected":"Устройство отклонило команду","busy":"Устройство занято. Повторите ввод.","noReply":"Устройство не подтвердило изменение"},"pg":["main"],"b":[{"i":"b_g_t","t":"gauge","k":"water_t","in":0,"out":1,"u":"°C","d":1,"min":18,"max":32},{"i":"b_g_ph","t":"gauge","k":"ph","in":0,"out":1,"d":1,"min":5,"max":9},{"i":"b_pr_lv","t":"progress","k":"level","in":0,"out":1,"u":"%","d":0,"min":0,"max":100},{"i":"b_s_tds","t":"sensor","k":"tds","in":0,"out":1,"u":"ppm","d":0},{"i":"b_in_h","t":"indicator","k":"heating","in":0,"out":1,"on":"греет","off":"ожидание"},{"i":"b_sw_l","t":"switch","k":"gpio16","in":1,"out":1},{"i":"b_sw_f","t":"switch","k":"gpio17","in":1,"out":1},{"i":"b_sw_a","t":"switch","k":"gpio18","in":1,"out":1},{"i":"b_sw_h","t":"switch","k":"gpio19","in":1,"out":1},{"i":"b_b_feed","t":"button","k":"feed","in":1,"out":0,"act":"send","val":"now"},{"i":"b_s_fed","t":"sensor","k":"fed_today","in":0,"out":1,"u":"раз","d":0},{"i":"b_sel_l","t":"select","k":"light_prog","in":1,"out":1},{"i":"b_ch","t":"chart","k":"water_t","in":0,"out":1,"u":"°C","d":1,"min":20,"max":30,"pts":90,"fill":1}]};
   var tx = CFG.tx;
   var root = document.documentElement;
   var q = function (s, r) { return (r || document).querySelector(s); };
@@ -32,19 +32,21 @@
   function cv(c, v) { return c.num ? Number(v) : v; }
   function throttle(fn, ms) {
     var last = 0, tm = 0, pend;
-    return function (v) {
+    function sendThrottled(v) {
       var now = Date.now();
       clearTimeout(tm);
       if (now - last >= ms) { last = now; fn(v); }
       else { pend = v; tm = setTimeout(function () { last = Date.now(); fn(pend); }, ms - (now - last)); }
-    };
+    }
+    sendThrottled.cancel = function () { clearTimeout(tm); pend = undefined; last = 0; };
+    return sendThrottled;
   }
 
   /* ---------- WebSocket ---------- */
   var H = Object.create(null);
   function on(k, fn) { if (!k) return; (H[k] = H[k] || []).push(fn); }
   function emit(k, v, st) { var l = H[k]; if (l) for (var i = 0; i < l.length; i++) l[i](v, st); }
-  var ws = null, isOpen = false, delay = 500;
+  var ws = null, isOpen = false, delay = 500, serial = 0, acks = Object.create(null);
   function setStatus(s) {
     var el = document.getElementById('wd-status');
     if (!el) return;
@@ -52,9 +54,24 @@
     var sp = q('span', el);
     if (sp) sp.textContent = tx[s];
   }
-  function send(k, v) {
-    if (!k || !ws || !isOpen) return false;
-    try { ws.send(JSON.stringify({ t: 'set', k: k, v: v })); return true; } catch (e) { return false; }
+  function send(k, v, hold, done) {
+    return transmit(hold ? 'hold' : 'set', k, v, done);
+  }
+  function transmit(t, k, v, done) {
+    var n = done ? ++serial : 0;
+    var body = JSON.stringify({ t: t, n: n, k: k, v: v });
+    if (new TextEncoder().encode(body).length > CFG.commandBytes) { if (done) done(tx.tooLong); return false; }
+    if (!k || !ws || !isOpen) { if (done) done(tx.noconn); return false; }
+    try { ws.send(body); } catch (e) { if (done) done(tx.noconn); return false; }
+    if (done) acks[n] = { done: done, timer: setTimeout(function () { finish(n, tx.noReply); }, 3000) };
+    return true;
+  }
+  function finish(n, message) {
+    var pending = acks[n];
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    delete acks[n];
+    pending.done(message);
   }
   function retry() { setTimeout(connect, delay); delay = Math.min(delay * 2, CFG.rc); }
   function connect() {
@@ -62,7 +79,12 @@
     try { ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + CFG.ws); }
     catch (e) { setStatus('offline'); retry(); return; }
     ws.onopen = function () { isOpen = true; delay = 500; setStatus('online'); };
-    ws.onclose = function () { isOpen = false; setStatus('offline'); retry(); };
+    ws.onclose = function () {
+      isOpen = false; setStatus('offline');
+      for (var n in acks) finish(n, tx.noconn);
+      document.dispatchEvent(new Event('wd-disconnect'));
+      retry();
+    };
     ws.onerror = function () { try { ws.close(); } catch (e) {} };
     ws.onmessage = function (ev) {
       var m;
@@ -71,6 +93,15 @@
       if (m.t === 'state' && m.v && typeof m.v === 'object') {
         for (var k in m.v) if (Object.prototype.hasOwnProperty.call(m.v, k)) emit(k, m.v[k], true);
       } else if (m.t === 'set' && typeof m.k === 'string') emit(m.k, m.v, false);
+      else if (m.t === 'ack') {
+        var message = m.ok ? tx.applied : m.e === 'busy' ? tx.busy : tx.rejected;
+        if (m.n) finish(m.n, message);
+        else if (!m.ok) {
+          var status = document.getElementById('wd-status');
+          var detail = status && q('span', status);
+          if (detail) detail.textContent = message;
+        }
+      }
     };
   }
 
@@ -164,15 +195,21 @@
   INIT.button = function (c, el) {
     if (!c.in) return;
     if (c.act === 'send') { el.addEventListener('click', function () { send(c.k, c.val); }); return; }
-    var down = false;
-    function dn() { if (down) return; down = true; el.setAttribute('data-down', '1'); send(c.k, true); }
-    function up() { if (!down) return; down = false; el.removeAttribute('data-down'); send(c.k, false); }
+    var down = false, renew;
+    function dn() {
+      if (down || !send(c.k, true, true)) return;
+      down = true; el.setAttribute('data-down', '1');
+      renew = setInterval(function () { if (!send(c.k, true, true)) up(); }, 250);
+    }
+    function up() { if (!down) return; down = false; clearInterval(renew); el.removeAttribute('data-down'); send(c.k, false, true); }
     el.addEventListener('pointerdown', function (e) { try { el.setPointerCapture(e.pointerId); } catch (x) {} dn(); });
     ['pointerup', 'pointercancel', 'lostpointercapture', 'blur'].forEach(function (n) { el.addEventListener(n, up); });
     el.addEventListener('keydown', function (e) { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); dn(); } });
     el.addEventListener('keyup', up);
     el.addEventListener('contextmenu', function (e) { e.preventDefault(); });
     document.addEventListener('visibilitychange', function () { if (document.hidden) up(); });
+    document.addEventListener('wd-disconnect', up);
+    window.addEventListener('pagehide', up);
   };
   INIT.switch = INIT.checkbox = function (c, el, r) {
     var i = r('i');

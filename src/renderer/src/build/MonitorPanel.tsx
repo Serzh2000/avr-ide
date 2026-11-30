@@ -11,7 +11,9 @@ import { useBuild } from './useBuild'
 /** Запуск/остановка порта и скорость — общие для «Монитора порта» и «Плоттера» (порт открывается один раз). */
 export function PortControls(): ReactNode {
   const proMode = useProStore((s) => s.proMode)
-  const port = useUi((s) => s.port)
+  const selectedPort = useUi((s) => s.port)
+  const sessionPort = useMonitor((s) => s.sessionPort)
+  const port = sessionPort ?? selectedPort
   const busy = useBuild((s) => s.busy)
   const found = useBuild((s) => s.status?.found)
   const running = useMonitor((s) => s.running)
@@ -46,8 +48,10 @@ export default function MonitorPanel(): ReactNode {
   const baud = useMonitor((s) => s.baud)
   const clearText = useMonitor((s) => s.clearText)
   const send = useMonitor((s) => s.send)
-  const port = useUi((s) => s.port)
+  const port = useMonitor((s) => s.sessionPort)
   const [input, setInput] = useState('')
+  const [sending, setSending] = useState(false)
+  const sendPending = useRef(false)
   const [eol, setEol] = useState('\n')
   const box = useRef<HTMLPreElement>(null)
   const stick = useRef(true)
@@ -55,9 +59,15 @@ export default function MonitorPanel(): ReactNode {
   useEffect(() => { const el = box.current; if (el && stick.current) el.scrollTop = el.scrollHeight }, [text])
 
   const doSend = async (): Promise<void> => {
-    if (!running) return
-    await send(input + eol)
-    setInput('')
+    if (!running || sendPending.current) return
+    sendPending.current = true
+    setSending(true)
+    try {
+      if (await send(input + eol)) setInput((value) => value === input ? '' : value)
+    } finally {
+      sendPending.current = false
+      setSending(false)
+    }
   }
 
   return (
@@ -82,7 +92,7 @@ export default function MonitorPanel(): ReactNode {
             : `Выберите порт, укажите скорость из Serial.begin() и нажмите «Запустить». Для проверки добавьте в setup(): Serial.begin(${baud}); Serial.println("Привет!");`} />
       )}
       <div className="panel-actions send-row">
-        <input className="input grow" value={input} placeholder={running ? 'Отправить в порт…' : 'Сначала запустите монитор'} disabled={!running}
+        <input className="input grow" value={input} placeholder={running ? `Отправить в ${port}…` : 'Сначала запустите монитор'} disabled={!running}
           onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') void doSend() }} />
         <Select value={eol} onChange={(e) => setEol(e.target.value)} className="select small" title="Что добавлять в конец строки">
           <option value="">Без конца строки</option>
@@ -90,7 +100,7 @@ export default function MonitorPanel(): ReactNode {
           <option value={'\r'}>Возврат каретки</option>
           <option value={'\r\n'}>CR + NL</option>
         </Select>
-        <Button size="sm" onClick={() => void doSend()} disabled={!running}>Отправить</Button>
+        <Button size="sm" onClick={() => void doSend()} disabled={!running || sending}>Отправить</Button>
       </div>
     </div>
   )

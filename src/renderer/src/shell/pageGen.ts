@@ -7,6 +7,7 @@ import { parseSketch } from '../uibuilder/sketch/parse'
 import type { SketchInfo } from '../uibuilder/sketch/parse'
 import type { UiProject } from '../uibuilder/core/index'
 import type { PageKind } from '../uibuilder/sketch/integrate'
+import { mergeGenerated } from '../uibuilder/core/generate'
 import { generateCpp, generateSite, parseProject as parseWeb, resolveWdProject, validate as validateWeb } from '../webdesign/core/index'
 
 export type BoardPlatform = 'esp32' | 'esp8266' | 'pico-w' | 'avr' | 'stm32' | 'rp2040' | 'generic' | null
@@ -33,16 +34,15 @@ export type PageGen =
 
 const espPlatform = (b: BoardPlatform | undefined): 'esp32' | 'esp8266' | null => (b === 'esp32' || b === 'esp8266' ? b : null)
 
-/** Какой API LEDC использовался в уже записанном заголовке ESPUI (в ui.json он не хранится). */
+/** Какой API LEDC использовался в старом заголовке ESPUI без настройки в JSON. */
 export function ledcApiFromHeader(header: string | null): 'v2' | 'v3' {
   const m = header ? /LEDC API (v2|v3)/.exec(header) : null
   return m && m[1] === 'v2' ? 'v2' : 'v3'
 }
 
-/** Текст ui.json для сохранения в папку проекта: ядро ESP32 3.x (по умолчанию) не пишется, 2.x запоминается полем ledcApi. */
+/** Текст ui.json для сохранения в папку проекта. */
 export function serializeUiPage(project: UiProject, ledcApi: 'v2' | 'v3'): string {
   const text = serializeUi(project)
-  if (ledcApi !== 'v2') return text
   return JSON.stringify({ ...(JSON.parse(text) as object), ledcApi }, null, 2) + '\n'
 }
 
@@ -65,9 +65,10 @@ export function guardWebHeader(header: string, errorCount: number): string {
 
 /** Состояние связи страницы со скетчем: не подключена / подключена и код актуален / подключена, но код устарел. */
 export type PageLinkState = 'off' | 'ok' | 'stale'
-export function pageLinkState(connected: boolean, diskHeader: string | null, liveHeader: string | null): PageLinkState {
+export function pageLinkState(connected: boolean, diskHeader: string | null, liveHeader: string | null, kind?: PageKind): PageLinkState {
   if (!connected) return 'off'
-  return liveHeader !== null && diskHeader === liveHeader ? 'ok' : 'stale'
+  const expected = kind === 'ui' && liveHeader !== null ? mergeGenerated(diskHeader, liveHeader) : liveHeader
+  return diskHeader !== null && diskHeader === expected ? 'ok' : 'stale'
 }
 
 /** Сколько элементов на странице из текста ui.json / web_design.json (0 — пусто или файл не разобрался). */
@@ -96,6 +97,7 @@ export interface GenInput {
   sketchCode: string | null
   /** Платформа выбранной платы, если она поддерживает интеграцию. */
   board?: BoardPlatform
+  fqbn?: string
   /** Уже записанный заголовок (из него берётся ядро LEDC для ESPUI). */
   existingHeader?: string | null
   /** Готовый разбор скетча (чтобы не разбирать дважды). */
@@ -103,7 +105,7 @@ export interface GenInput {
 }
 
 export function genPage(kind: PageKind, inp: GenInput): PageGen {
-  const sketch = inp.sketch !== undefined ? inp.sketch : inp.sketchCode === null ? null : parseSketch(inp.sketchCode)
+  const sketch = inp.sketch !== undefined ? inp.sketch : inp.sketchCode === null ? null : parseSketch(inp.sketchCode, inp.board)
   const plat = espPlatform(inp.board)
   if (kind === 'ui') {
     const r = parseUi(inp.json)
@@ -131,7 +133,7 @@ export function genPage(kind: PageKind, inp: GenInput): PageGen {
   else if (plat) proj.platform = plat
   const res = resolveWdProject(proj, sketch)
   const site = generateSite(res.project)
-  const issues = [...validateWeb(res.project, site), ...res.issues]
+  const issues = [...validateWeb(res.project, site, false, inp.fqbn), ...res.issues]
   const conv = (i: (typeof issues)[number]): PageProblem => ({ severity: i.severity, message: i.message, targetId: i.blockId })
   const errors = issues.filter((i) => i.severity === 'error').map(conv)
   let header = generateCpp(res.project, site).header

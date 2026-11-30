@@ -1,3 +1,4 @@
+import { isValidEntryName } from '../files/paths'
 // Чистая логика «пакетов ядер» (без electron, сети и файловой системы): разбор manifest.json, безопасные пути,
 // проверка индексов, план установки. Покрыта тестами в cores.test.ts.
 import { isAbsolute, resolve, sep } from 'path'
@@ -48,6 +49,9 @@ export interface PackManifest {
   unpackFactor: number
   files: PackFileEntry[]
 }
+
+export const MAX_LIBRARY_INDEX_BYTES = 128 * 1024 * 1024
+export const OFFICIAL_INDEX_URL = 'https://downloads.arduino.cc/packages/package_index.json'
 
 const MAX_FILE = 8 * 1024 * 1024 * 1024
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,200}$/
@@ -109,7 +113,7 @@ export function parseManifest(raw: string): PackManifest {
     if (!isObj(e)) return bad('запись индекса')
     const url = str(e, 'url', URL_RE, 'url индекса')
     const file = safeRel(e.file, 'index')
-    if (!/\.json$/.test(file)) bad('индекс должен быть файлом .json')
+    if (file !== 'index/' + indexFileName(url)) bad('имя файла индекса не совпадает с адресом')
     const out: PackIndexEntry = { url, file, size: num(e, 'size', file), sha256: str(e, 'sha256', SHA_RE, 'sha256 индекса') }
     if (e.sig !== undefined) {
       if (!isObj(e.sig)) return bad('подпись индекса')
@@ -139,7 +143,15 @@ export function parseManifest(raw: string): PackManifest {
   })
   const plats = files.filter((f) => f.kind === 'platform')
   if (plats.length !== 1 || plats[0].name !== arch || plats[0].packager !== pkg || plats[0].version !== version) bad('в пакете должна быть ровно одна платформа, совпадающая с package/arch/version')
-  if (!indexes.some((x) => x.url === indexUrl)) bad('основной индекс пакета не найден среди indexes')
+  if (plats[0].index !== indexUrl) bad('платформа должна ссылаться на основной индекс пакета')
+  const indexNames = new Set<string>()
+  for (const index of indexes) {
+    const name = indexFileName(index.url).toLowerCase()
+    if (indexNames.has(name)) bad('имена индексов совпадают')
+    indexNames.add(name)
+    if (index.url !== OFFICIAL_INDEX_URL && !files.some((file) => file.index === index.url)) bad('индекс не используется архивами пакета')
+    if (name === 'package_index.json' && index.url !== OFFICIAL_INDEX_URL) bad('имя официального индекса зарезервировано')
+  }
   let libraryIndex: PackLibraryIndex | undefined
   if (j.libraryIndex !== undefined) {
     const l = j.libraryIndex
@@ -184,7 +196,10 @@ export function indexSatisfies(json: unknown, m: PackManifest, indexUrl: string)
 
 /** Имя файла индекса в каталоге данных — как у arduino-cli: последний сегмент адреса. */
 export function indexFileName(url: string): string {
-  try { return decodeURIComponent(new URL(url).pathname.split('/').pop() ?? '') } catch { return '' }
+  let name = ''
+  try { name = decodeURIComponent(new URL(url).pathname.split('/').pop() ?? '') } catch { /* Неверный адрес. */ }
+  if (!isValidEntryName(name) || !/^[A-Za-z0-9][A-Za-z0-9_.-]*\.json$/.test(name) || name.toLowerCase() === 'library_index.json') bad('недопустимое имя индекса')
+  return name
 }
 
 // ---------- План установки ----------
@@ -194,8 +209,8 @@ export type PackStatus = 'ready' | 'installed' | 'upgrade' | 'newer'
 /** Статус пакета относительно установленного ядра. */
 export function packStatus(m: PackManifest, installed: string | undefined): PackStatus {
   if (!installed) return 'ready'
-  const c = compareVersions(installed, m.version)
-  return c === 0 ? 'installed' : c < 0 ? 'upgrade' : 'newer'
+  if (installed === m.version) return 'installed'
+  return compareVersions(installed, m.version) <= 0 ? 'upgrade' : 'newer'
 }
 
 export interface PlanInput {
@@ -204,8 +219,8 @@ export interface PlanInput {
   installed?: string
   /** Индексы пользователя: имя файла → разобранный JSON (null — файла нет или он не читается) */
   dataIndexes: Map<string, unknown | null>
-  /** Файлы, уже лежащие в staging/packages: имя → размер */
-  staged: Map<string, number>
+  /** Файлы, уже лежащие в staging/packages: имя → SHA-256 */
+  staged: Map<string, string>
   /** Уже установленные инструменты («пакетировщик/имя/версия»): их архивы копировать не нужно */
   installedTools?: Set<string>
   /** В каталоге данных уже есть library_index.json */
@@ -222,7 +237,7 @@ export interface InstallPlan {
   action: 'skip' | 'install' | 'blocked'
   reason: string
   copyIndexes: PackIndexEntry[]
-  /** Архивы, которые нужно скопировать в staging (уже лежащие с верным размером не копируются и потом не удаляются) */
+  /** Архивы, которые нужно скопировать в staging (уже проверенные по SHA-256 не копируются и потом не удаляются) */
   copyFiles: PackFileEntry[]
   /** Распаковать индекс библиотек в каталог данных */
   copyLibraryIndex: boolean
@@ -232,7 +247,6 @@ export interface InstallPlan {
   command: string[]
 }
 
-const defaultIndexUrl = 'https://downloads.arduino.cc/packages/package_index.json'
 const sameUrlLoose = (a: string, b: string): boolean => a.replace(/\/+$/, '').toLowerCase() === b.replace(/\/+$/, '').toLowerCase()
 
 const GB = 1024 ** 3
@@ -250,12 +264,12 @@ export function planInstall(p: PlanInput): InstallPlan {
   const copyLibraryIndex = !!m.libraryIndex && !p.hasLibraryIndex
   // Инструмент, который уже установлен, не копируем: arduino-cli его всё равно пропустит
   const need = m.files.filter((f) => f.kind === 'platform' || !p.installedTools?.has(`${f.packager}/${f.name}/${f.version}`))
-  const copyFiles = need.filter((f) => p.staged.get(f.path.slice('packages/'.length)) !== f.size)
+  const copyFiles = need.filter((f) => p.staged.get(f.path.slice('packages/'.length)) !== f.sha256)
   const stagingBytes = copyFiles.reduce((s, f) => s + f.size, 0)
   // Распаковка занимает ≈ unpackFactor × размера архивов; архивы в staging временные (удаляются после установки)
-  const needData = Math.round(need.reduce((s, f) => s + f.size, 0) * m.unpackFactor) + copyIndexes.reduce((s, x) => s + x.size * 2, 0) + (copyLibraryIndex ? 80 * 1048576 : 0)
+  const needData = Math.round(need.reduce((s, f) => s + f.size, 0) * m.unpackFactor) + copyIndexes.reduce((s, x) => s + x.size * 2, 0) + (copyLibraryIndex ? MAX_LIBRARY_INDEX_BYTES : 0)
   const needStaging = stagingBytes
-  const addUrl = sameUrlLoose(m.indexUrl, defaultIndexUrl) || p.configuredUrls.some((u) => sameUrlLoose(u, m.indexUrl)) ? null : m.indexUrl
+  const addUrl = sameUrlLoose(m.indexUrl, OFFICIAL_INDEX_URL) || p.configuredUrls.some((u) => sameUrlLoose(u, m.indexUrl)) ? null : m.indexUrl
   const command = ['core', 'install', `${m.coreId}@${m.version}`, '--no-color']
 
   const lack = (need: number, free: number): boolean => free < need + 200 * 1048576

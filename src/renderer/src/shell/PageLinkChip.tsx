@@ -25,11 +25,12 @@ export function PageLinkChip({ kind, connected, liveHeader, onUpdate, testid, co
   compact?: boolean
 }): ReactNode {
   const disk = usePageLink((s) => s[kind].header)
-  const st = pageLinkState(connected, disk, liveHeader)
+  const headerOnly = usePageLink((s) => s[kind].headerOnly)
+  const st = pageLinkState(connected, disk, liveHeader, kind)
   return (
     <span className={`pl-chip ${st}${compact ? ' compact' : ''}`} data-testid={testid} data-state={st}>
       <Icon name={st === 'ok' ? 'check' : st === 'stale' ? 'refresh' : 'plug'} size={13} />
-      <span className="pl-chip-t" title={st === 'off' ? 'Страница ещё не добавлена в скетч' : st === 'stale' ? 'Сгенерированный файл отличается от страницы: он обновится сам перед «Проверить»/«Загрузить» или по кнопке' : 'Файл страницы совпадает с тем, что в конструкторе'}><span className="pl-t-full">{TEXT[st]}</span><span className="pl-t-short">{SHORT[st]}</span></span>
+      <span className="pl-chip-t" title={headerOnly ? 'Чтобы заменить страницу, подтвердите запись нового заголовка.' : st === 'off' ? 'Страница ещё не добавлена в скетч' : st === 'stale' ? 'Сгенерированный файл отличается от страницы: он обновится сам перед «Проверить»/«Загрузить» или по кнопке' : 'Файл страницы совпадает с тем, что в конструкторе'}><span className="pl-t-full">{headerOnly ? 'Есть только заголовок' : TEXT[st]}</span><span className="pl-t-short">{headerOnly ? 'Только заголовок' : SHORT[st]}</span></span>
       {st === 'stale' && <button className="pl-chip-btn" data-testid={`${testid}-update`} onClick={onUpdate}>Обновить</button>}
       {st !== 'off' && <button className="pl-chip-btn pl-check" data-testid={`${testid}-check`} onClick={() => void checkPage(kind)} title="Проверить страницу: собрать скетч вместе со страницей (плата не нужна) и показать ошибки в «Проблемах»" aria-label="Проверить страницу">{compact ? <Icon name="zap" size={14} /> : 'Проверить страницу'}</button>}
     </span>

@@ -1,3 +1,5 @@
+import { useProject } from './project'
+import { mergeGenerated } from '../uibuilder/core/generate'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { diffHunks, lineDiff, planDeclareVariable, planIntegration } from '../uibuilder/sketch/integrate'
@@ -204,7 +206,7 @@ test('генератор не объявляет внешние переменн
   assert.equal(/^float temperature =/m.test(h), false)
   assert.ok(/^int own = 3;/m.test(h))
   assert.ok(h.includes('wd_prev_temperature'))
-  assert.ok(h.includes('wd_send("temperature", temperature)'))
+  assert.ok(h.includes('wd_send("temperature", ::temperature)'))
 })
 
 test('resolveWdProject: тип из скетча, пропавшая, const, двойное объявление, поздняя', () => {
@@ -223,7 +225,7 @@ test('resolveWdProject: тип из скетча, пропавшая, const, д�
   assert.equal(r.project.variables[0].type, 'float')
   assert.equal(r.project.variables[0].init, '21.5')
   const codes = r.issues.map((i) => i.code)
-  for (const c of ['sketch-var-const', 'sketch-var-missing', 'sketch-var-late', 'var-clash-sketch']) assert.ok(codes.includes(c), c)
+  for (const c of ['sketch-var-const', 'sketch-var-missing', 'sketch-var-after-include', 'var-clash-sketch']) assert.ok(codes.includes(c), c)
   // проблема привязана к блоку, который использует переменную
   const missing = r.issues.find((i) => i.code === 'sketch-var-missing')!
   assert.equal(missing.blockId, 'b2')
@@ -278,13 +280,25 @@ test('genPage ESPUI: детерминирован, берёт тип из ске
 test('genPage: ядро LEDC берётся из json, затем из прежнего заголовка', () => {
   const p = createDefaultProject('esp32')
   assert.equal(ledcApiFromJson(serializeUiPage(p, 'v2')), 'v2')
-  assert.equal(ledcApiFromJson(serializeUiPage(p, 'v3')), null)
+  assert.equal(ledcApiFromJson(serializeUiPage(p, 'v3')), 'v3')
   assert.equal(ledcApiFromHeader('// Платформа: esp32, LEDC API v2'), 'v2')
   assert.equal(ledcApiFromHeader(null), 'v3')
   const g = genPage('ui', { json: serializeUiPage(p, 'v2'), sketchCode: SKETCH })
   assert.ok(g.ok && g.header.includes('LEDC API v2'))
   const g2 = genPage('ui', { json: serializeUi(p), sketchCode: SKETCH, existingHeader: '// LEDC API v2' })
   assert.ok(g2.ok && g2.header.includes('LEDC API v2'))
+  const g3 = genPage('ui', { json: serializeUiPage(p, 'v3'), sketchCode: SKETCH, existingHeader: '// LEDC API v2' })
+  assert.ok(g3.ok && g3.header.includes('LEDC API v3'))
+})
+
+test('обновление ESPUI сохраняет строки вне маркеров и отказывается от двусмысленных границ', () => {
+  const old = '#pragma once\r\n// <<GEN BEGIN>>\r\nстарое\r\n// <<GEN END>>\r\nvoid myFunction() {}\r\n'
+  const generated = '// заголовок\n// <<GEN BEGIN>>\nновое\nстрока\n// <<GEN END>>\n'
+  assert.equal(mergeGenerated(old, generated), old.replace('старое', 'новое\r\nстрока'))
+  assert.equal(mergeGenerated(old.replace('// <<GEN END>>', '// <<GEN END>> случайный текст'), generated), null)
+  assert.equal(mergeGenerated(old + '// <<GEN BEGIN>>\r\n', generated), null)
+  assert.equal(mergeGenerated(null, generated), generated)
+  assert.equal(pageLinkState(true, mergeGenerated(old, generated), generated, 'ui'), 'ok')
 })
 
 test('genPage: платформа платы переопределяет платформу страницы; повреждённый файл — ok:false', () => {
@@ -357,4 +371,37 @@ test('explainFailure: #error страницы и двойное объявлен
   assert.match(e2!.text, /переменную из скетча/)
   // обычное переопределение без файла страницы — не наша тема
   assert.equal(explainFailure(["sketch.ino:3:5: error: redefinition of 'int a'"], '')?.action === 'openWeb', false)
+})
+
+test('связь страницы учитывает достижимый заголовок и условие платы', async () => {
+  const before = useProject.getState()
+  const root = '/Panel'
+  const path = root + '/Panel.ino'
+  const files = {
+    [root + '/panel.h']: '#ifdef ESP8266\n#include "ui_generated.h"\n#endif\n#include "web_generated.h"\n',
+    [root + '/archive/old.ino']: '#include "ui_generated.h"\nvoid setup() {}',
+    [root + '/src/app.cpp']: 'void loop() {}'
+  } as Record<string, string>
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { api: { fs: {
+    read: async (name: string) => Object.hasOwn(files, name) ? { ok: true, data: { content: files[name] } } : { ok: false, notFound: true }
+  } } } })
+  try {
+    const { inspectSketchPages } = await import('./pageLink')
+    useProject.setState({ root, mainFile: path, tree: [
+      { name: 'panel.h', path: root + '/panel.h', dir: false },
+      { name: 'archive', path: root + '/archive', dir: true, children: [{ name: 'old.ino', path: root + '/archive/old.ino', dir: false }] },
+      { name: 'src', path: root + '/src', dir: true, children: [{ name: 'app.cpp', path: root + '/src/app.cpp', dir: false }] }
+    ] })
+    const code = 'float temperature = 23;\n#include "panel.h"\n'
+    const active = await inspectSketchPages(code, 'esp32')
+    assert.equal(active.connections.has('ui'), false)
+    assert.equal(active.connections.get('web')?.[0].path, 'panel.h')
+    assert.equal(active.main.includes.find((entry) => entry.header === 'web_generated.h')?.line, 2)
+    assert.equal(active.sources.length, 1)
+    assert.ok(active.sources[0].sketch.loop)
+    assert.equal((await inspectSketchPages(code, 'esp8266')).connections.has('ui'), true)
+  } finally {
+    useProject.setState(before)
+    Reflect.deleteProperty(globalThis, 'window')
+  }
 })

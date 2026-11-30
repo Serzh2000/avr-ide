@@ -296,6 +296,7 @@ function curtainsGates(platform: Platform): WdProject {
   const p = createProject(platform)
   p.page.title = 'Шторы и ворота'
   p.wifi.hostname = 'gates'
+  p.device.drive = { open: 'b_open', close: 'b_close', pauseMs: 1000 }
   p.page.theme.radius = 14
   p.variables = [
     { name: 'curtain_pos', type: 'int', init: '40' },

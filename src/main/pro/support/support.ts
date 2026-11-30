@@ -2,11 +2,12 @@
 // Скачиваются по запросу (после подтверждения пользователя) с адресов неизменяемых коммитов тегов, проверяются по git-SHA-1 (blob) из манифеста,
 // кэшируются в папке данных приложения и копируются в проект (drivers/CMSIS, startup/). Лицензия файлов — Apache-2.0 (© STMicroelectronics, © Arm).
 import { createHash } from 'crypto'
-import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'fs/promises'
+import { lstat, mkdir, readFile, rename, rm, stat, writeFile } from 'fs/promises'
 import { dirname, join } from 'path'
+import { checkedPath, identifyRoot, missing, writeAtomic, type RootIdentity } from '../../files/safe-file'
 import { listChips } from '../../../shared/pro/chipdb'
 import type { ChipRecord } from '../../../shared/pro/chipdb'
-import { STARTUP_PLACEHOLDER } from '../project/scaffold'
+import { isStartupStub } from '../project/scaffold'
 import type { ProProject } from '../project/types'
 import { supportDir } from '../paths'
 import { SUPPORT_CORES, SUPPORT_DEVICES } from './manifest'
@@ -101,10 +102,11 @@ export async function supportStatus(root: string, project: ProProject): Promise<
   const plan = supportPlanFor(rec, project.startupFile)
   if (!plan) return { known: false, chip: rec.name, installed: true, cached: false, downloadBytes: 0, missing: [], sources: [], licenses: [] }
   const missing: string[] = []
+  const identity = await identifyRoot(root)
   for (const j of plan.jobs) {
-    const p = join(root, ...j.dest.split('/'))
+    const p = await checkedPath(root, join(root, ...j.dest.split('/')), identity)
     if (!(await exists(p))) missing.push(j.dest)
-    else if (j.kind === 'startup' && (await readFile(p, 'utf8')).includes(STARTUP_PLACEHOLDER)) missing.push(j.dest)
+    else if (j.kind === 'startup' && isStartupStub(await readFile(p, 'utf8'))) missing.push(j.dest)
   }
   let dl = 0
   let allCached = true
@@ -149,24 +151,32 @@ export async function fetchToCache(jobs: SupportJob[], h: SupportHooks, fetchImp
 }
 
 /** Копирует файлы из кэша в проект; существующие файлы (кроме заготовки startup) не перезаписываются. Возвращает список записанных путей. */
-export async function copyIntoProject(root: string, jobs: SupportJob[], opts: { overwrite?: boolean } = {}): Promise<string[]> {
+export async function copyIntoProject(root: string, jobs: SupportJob[], identity?: RootIdentity): Promise<string[]> {
+  identity ??= await identifyRoot(root)
   const written: string[] = []
+  const install = async (rel: string, data: Buffer, startup = false): Promise<boolean> => {
+    const requested = join(root, rel)
+    const target = await checkedPath(root, requested, identity)
+    const info = await lstat(target).catch((e) => { if (!missing(e)) throw e; return null })
+    if (info && (!startup || !info.isFile())) return false
+    const before = info ? await readFile(target) : null
+    if (before && !isStartupStub(before.toString('utf8'))) return false
+    await mkdir(dirname(target), { recursive: true })
+    await writeAtomic(target, data, async () => {
+      if (target !== await checkedPath(root, requested, identity)) throw new Error('Путь установки изменился.')
+      const current = await readFile(target).catch((e) => { if (!missing(e)) throw e; return null })
+      if (before ? !current?.equals(before) : current !== null) throw new Error('Файл проекта изменился во время установки.')
+    }, before === null)
+    return true
+  }
   for (const j of jobs) {
-    const dest = join(root, ...j.dest.split('/'))
-    if (await exists(dest)) {
-      const isStub = j.kind === 'startup' && (await readFile(dest, 'utf8')).includes(STARTUP_PLACEHOLDER)
-      if (!isStub && !opts.overwrite) continue
-    }
-    await mkdir(dirname(dest), { recursive: true })
-    await copyFile(j.cache, dest)
-    written.push(j.dest)
+    const bytes = await readFile(j.cache)
+    if (gitBlobSha1(bytes) !== j.sha1) throw new Error('Файл поддержки в кэше изменился. Повторите установку.')
+    if (await install(j.dest, bytes, j.kind === 'startup')) written.push(j.dest)
   }
-  if (written.length) {
-    const notice = join(root, 'drivers', 'CMSIS', 'README.txt')
-    if (!(await exists(notice))) {
-      await writeFile(notice, 'Файлы CMSIS получены AVR IDE из репозиториев STMicroelectronics (cmsis_core, cmsis-device-*) и проверены по git-SHA-1.\nЛицензия — Apache-2.0 (© STMicroelectronics, © Arm Limited), тексты лицензий и SPDX-заголовки сохранены в файлах.\n', 'utf8')
-    }
-  }
+  if (written.length) await install('drivers/CMSIS/README.txt', Buffer.from(
+    'Файлы CMSIS получены AVR IDE из репозиториев STMicroelectronics (cmsis_core, cmsis-device-*) и проверены по git-SHA-1.\nЛицензия — Apache-2.0 (© STMicroelectronics, © Arm Limited), тексты лицензий и SPDX-заголовки сохранены в файлах.\n'
+  ))
   return written
 }
 
@@ -176,9 +186,10 @@ export async function installSupport(root: string, project: ProProject, h: Suppo
   if (!rec) throw new Error('Для этого кристалла нет пакета поддержки: добавьте файлы CMSIS в проект вручную.')
   const plan = supportPlanFor(rec, project.startupFile)
   if (!plan) throw new Error('Для этого кристалла нет пакета поддержки: добавьте файлы CMSIS в проект вручную.')
+  const identity = await identifyRoot(root)
   await fetchToCache(plan.jobs, h, fetchImpl)
   h.progress('Копирование в проект', null)
-  const written = await copyIntoProject(root, plan.jobs)
+  const written = await copyIntoProject(root, plan.jobs, identity)
   h.log(`В проект добавлено файлов: ${written.length}\n`)
   return written
 }

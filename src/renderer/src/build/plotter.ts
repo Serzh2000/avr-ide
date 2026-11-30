@@ -101,6 +101,11 @@ export class PlotBuffer {
     this.version++
   }
 
+  snapshot(count: number): PlotSnapshot {
+    const { rows, start } = this.window(count)
+    return { rows: rows.map((row) => [...row]), start, names: [...this.names], count }
+  }
+
   /** Последние `count` строк, заканчивая абсолютным номером `endAbs` (не включая); без него — до конца. */
   window(count: number, endAbs?: number): { rows: number[][]; start: number } {
     const end = Math.min(endAbs ?? this.total, this.total)
@@ -132,14 +137,24 @@ export function computeRange(rows: number[][], visible: boolean[]): { min: numbe
 }
 
 /** «Круглые» деления оси: шаг 1, 2, 5 × 10^n. */
+export interface PlotSnapshot { rows: number[][]; start: number; names: string[]; count: number }
+
 export function niceTicks(min: number, max: number, target = 5): number[] {
   if (!(max > min) || !Number.isFinite(min) || !Number.isFinite(max)) return [min]
-  const raw = (max - min) / Math.max(1, target)
+  const limit = Math.min(100, Math.max(1, Math.ceil(target)))
+  const raw = (max - min) / limit
+  if (!Number.isFinite(raw) || raw <= 0) return [min, max]
   const pow = Math.pow(10, Math.floor(Math.log10(raw)))
   const f = raw / pow
   const step = (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * pow
   const out: number[] = []
-  for (let v = Math.ceil(min / step) * step; v <= max + step * 1e-9; v += step) out.push(Math.abs(v) < step * 1e-9 ? 0 : Number(v.toPrecision(12)))
+  if (!(step > 0) || !Number.isFinite(step)) return [min, max]
+  for (let v = Math.ceil(min / step) * step; out.length < limit * 2 + 2 && v <= max + step * 1e-9;) {
+    out.push(Math.abs(v) < step * 1e-9 ? 0 : v)
+    const next = v + step
+    if (!(next > v)) break
+    v = next
+  }
   return out
 }
 

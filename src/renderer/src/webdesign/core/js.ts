@@ -2,6 +2,7 @@
 import { fmt, jsonForScript, num } from './escape'
 import { STATUS_TEXT, textLang, usedTypes, isValidOtaPath } from './html'
 import { buildRuntime } from './runtime'
+import { WEB_COMMAND_MAX_BYTES } from './cppControl'
 import { parseRows, templateVars } from './sanitize'
 import { bindingKey, walk } from './factory'
 import type { Binding, Block, VarType, WdProject } from './types'
@@ -14,8 +15,8 @@ const ACTIVE: Block['type'][] = [
 ]
 
 const EXTRA_TX = {
-  ru: { needSsid: 'Введите имя сети', sent: 'Отправлено на устройство', noconn: 'Нет связи с устройством', otaNoFile: 'Выберите файл', otaOk: 'Загружено, устройство перезапускается', otaErr: 'Ошибка загрузки' },
-  en: { needSsid: 'Enter the network name', sent: 'Sent to the device', noconn: 'No connection to the device', otaNoFile: 'Choose a file', otaOk: 'Uploaded, the device is restarting', otaErr: 'Upload failed' }
+  ru: { needSsid: 'Введите имя сети', sent: 'Отправлено на устройство', noconn: 'Нет связи с устройством', otaNoFile: 'Выберите файл', otaOk: 'Загружено, устройство перезапускается', otaErr: 'Ошибка загрузки', tooLong: 'Слишком длинный текст. Сократите его.', applied: 'Устройство приняло значение', rejected: 'Устройство отклонило команду', busy: 'Устройство занято. Повторите ввод.', noReply: 'Устройство не подтвердило изменение' },
+  en: { needSsid: 'Enter the network name', sent: 'Sent to the device', noconn: 'No connection to the device', otaNoFile: 'Choose a file', otaOk: 'Uploaded, the device is restarting', otaErr: 'Upload failed', tooLong: 'The text is too long. Shorten it.', applied: 'Value accepted', rejected: 'The device rejected the command', busy: 'The device is busy. Try again.', noReply: 'The device did not confirm the change' }
 }
 
 export function bindingFlags(b: Binding): { in: boolean; out: boolean } {
@@ -54,7 +55,7 @@ export function buildConfig(p: WdProject): Cfg {
     if (key) {
       e.k = key
       e.in = f.in ? 1 : 0
-      e.out = f.out ? 1 : 0
+      e.out = f.out || (b.binding.kind === 'pin' && b.binding.direction === 'toPin') ? 1 : 0
     }
     if (pr.prefix) e.p = pr.prefix
     if (pr.suffix) e.s = pr.suffix
@@ -98,16 +99,13 @@ export function buildConfig(p: WdProject): Cfg {
       }
       e.cells = cells
     }
-    if (b.type === 'wifisetup') {
-      e.vs = pr.varSsid ?? ''
-      e.vp = pr.varPass ?? ''
-      e.vv = pr.varSave ?? ''
-    }
+    if (b.type === 'wifisetup') e.key = b.id
     if (b.type === 'ota') e.u = isValidOtaPath(pr.path ?? '') ? pr.path : '/update'
     entries.push(e)
   })
   return {
     ws: p.device.wsPath,
+    commandBytes: WEB_COMMAND_MAX_BYTES,
     rc: Math.round(num(p.page.reconnectMs, 5000, 1000, 60000)),
     tx: { ...tx, on, off, ...EXTRA_TX[textLang(p)] },
     pg: (p.pages?.length ? p.pages : [{ id: 'main' }]).map((x) => x.id),

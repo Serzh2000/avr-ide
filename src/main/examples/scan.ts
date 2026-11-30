@@ -1,11 +1,14 @@
+import { readPrefix } from '../files/safe-file'
 // Сканирование диска: примеры ядер, встроенных и установленных библиотек. Результат кэшируется, объём ограничен.
-import { readdir, readFile, stat } from 'fs/promises'
+import { lstat, readdir, realpath } from 'fs/promises'
 import { createHash } from 'node:crypto'
 import { homedir } from 'os'
-import { basename, dirname, join, resolve } from 'path'
+import { basename, dirname, join, relative, resolve, sep } from 'path'
 import { isInside } from '../files/paths'
+import { identifyRoot, verifyRoot } from '../files/safe-file'
+import type { RootIdentity } from '../files/safe-file'
 import { findCli } from '../cli/binary'
-import { capture } from '../cli/ipc'
+import { arduinoDirectories } from '../cli/config-dirs'
 import { compareVersions } from '../boardsources/core'
 import { parseProperties } from '../libsource/props'
 import { exampleLabel, parseArchitectures, pickMainIno } from './core'
@@ -33,19 +36,27 @@ const CACHE_MS = 30_000
 const PREVIEW_CUT = 120_000
 
 /** id → папка примера. Хранится только в main: renderer получает лишь идентификаторы. */
-let registry = new Map<string, string>()
-const previews = new Map<number, { id: string; dir: string }>()
+type RegisteredExample = { dir: string; identity: RootIdentity }
+let registry = new Map<string, RegisteredExample>()
+const previews = new Map<number, { id: string; example: RegisteredExample }>()
 let cache: ExamplesList | null = null
 let scanning: Promise<ExamplesList> | null = null
 
-export function exampleDir(id: unknown, owner?: number): string | null {
+export async function exampleDir(id: unknown, owner?: number): Promise<string | null> {
   if (typeof id !== 'string') return null
   const preview = owner === undefined ? undefined : previews.get(owner)
-  return registry.get(id) ?? (preview?.id === id ? preview.dir : null)
+  const example = preview?.id === id ? preview.example : registry.get(id)
+  if (!example) return null
+  try {
+    verifyRoot(example.dir, example.identity)
+    const entries = await readdir(example.identity.path, { withFileTypes: true })
+    return entries.some((e) => e.isFile() && /\.ino$/i.test(e.name)) ? example.identity.path : null
+  } catch { return null }
 }
 
 export function retainPreview(owner: number, id: string, dir: string): void {
-  previews.set(owner, { id, dir })
+  const example = registry.get(id) ?? previews.get(owner)?.example
+  if (example?.identity.path === dir) previews.set(owner, { id, example })
 }
 
 export function releasePreview(owner: number, id?: string): void {
@@ -58,7 +69,7 @@ const pathId = (p: string): string => {
 }
 
 async function isDir(p: string): Promise<boolean> {
-  const s = await stat(p).catch(() => null)
+  const s = await lstat(p).catch(() => null)
   return !!s?.isDirectory()
 }
 
@@ -95,12 +106,9 @@ async function cliDirs(): Promise<{ data: string; user: string }> {
   const f = findCli()
   if (f) {
     try {
-      const r = await capture(f.path, ['config', 'dump', '--format', 'json'])
-      if (r.code === 0) {
-        const j = JSON.parse(r.stdout) as { directories?: { data?: string; user?: string } }
-        if (j.directories?.data) data = j.directories.data
-        if (j.directories?.user) user = j.directories.user
-      }
+      const dirs = await arduinoDirectories(f.path)
+      data = dirs.data ?? data
+      user = dirs.user ?? user
     } catch { /* остаются каталоги по умолчанию */ }
   }
   return { data, user }
@@ -114,7 +122,7 @@ export async function scanExamples(force = false): Promise<ExamplesList> {
 }
 
 async function scan(): Promise<ExamplesList> {
-  const reg = new Map<string, string>()
+  const reg = new Map<string, RegisteredExample>()
   let n = 0
   let truncated = false
   const libs: ExampleLib[] = []
@@ -124,20 +132,31 @@ async function scan(): Promise<ExamplesList> {
     if (libs.length >= MAX_LIBS || n >= MAX_EXAMPLES) { truncated = true; return }
     const exDir = join(libDir, 'examples')
     if (!(await isDir(exDir))) return
+    const parent = await realpath(dirname(libDir)).catch(() => null)
+    const canonicalLib = await realpath(libDir).catch(() => null)
+    if (!parent || canonicalLib !== join(parent, basename(libDir)) ||
+        await realpath(exDir).catch(() => null) !== join(canonicalLib, 'examples')) return
     const found: { rel: string; abs: string }[] = []
     await findExamples(exDir, '', 0, found)
     if (!found.length) return
     let props: Record<string, string> = {}
-    try { props = parseProperties(await readFile(join(libDir, 'library.properties'), 'utf8')) } catch { /* у библиотек ядра файла может не быть */ }
+    try {
+      const limit = 64 * 1024
+      const data = await readPrefix(join(libDir, 'library.properties'), limit + 1)
+      if (data && data.length <= limit) props = parseProperties(data.toString('utf8'))
+    } catch { /* у библиотек ядра файла может не быть */ }
     const archs = core ? [core.split(':')[1]] : parseArchitectures(props['architectures'])
     const examples: ExampleItem[] = []
     for (const f of found) {
       if (n >= MAX_EXAMPLES) { truncated = true; break }
       const id = pathId(f.abs)
+      const identity = await identifyRoot(f.abs).catch(() => null)
+      if (!identity || identity.path !== join(canonicalLib, 'examples', f.rel)) continue
       n++
-      reg.set(id, f.abs)
+      reg.set(id, { dir: f.abs, identity })
       examples.push({ id, name: exampleLabel(f.rel) })
     }
+    if (!examples.length) return
     libs.push({
       id: `${origin}:${core ?? ''}:${basename(libDir)}`,
       name: props['name'] || basename(libDir).replace(/_/g, ' '),
@@ -176,7 +195,9 @@ export async function previewExample(dir: string): Promise<ExamplePreview> {
   const order = [...(main ? [main] : []), ...entries.filter((n) => n !== main).sort()].slice(0, 12)
   const files: ExamplePreview['files'] = []
   for (const name of order) {
-    const buf = await readFile(join(dir, name))
+    const path = join(dir, name)
+    const buf = await readPrefix(path, PREVIEW_CUT + 1)
+    if (!buf) continue
     if (buf.subarray(0, 4000).includes(0)) continue
     files.push({ name, content: buf.subarray(0, PREVIEW_CUT).toString('utf8').replace(/^﻿/, ''), cut: buf.length > PREVIEW_CUT })
   }
@@ -189,10 +210,26 @@ export async function exampleIdForPath(p: unknown): Promise<string | null> {
   const dir = dirname(resolve(p))
   await scanExamples()
   const id = pathId(dir)
-  if (exampleDir(id)) return id
+  if (!(await lstat(resolve(p)).catch(() => null))?.isFile()) return null
+  if (await exampleDir(id)) return id
   const dirs = await cliDirs()
-  if (![join(dirs.user, 'libraries'), dirs.data].some((root) => isInside(root, dir))) return null
-  if (!(await isDir(dir))) return null
-  registry.set(id, dir)
-  return id
+  const roots = [join(dirs.user, 'libraries'), join(homedir(), 'Documents', 'Arduino', 'libraries'), join(dirs.data, 'libraries')]
+  const data = resolve(dirs.data)
+  if (isInside(data, dir)) {
+    const parts = relative(data, dir).split(sep)
+    if (parts[0] === 'packages' && parts[2] === 'hardware' && parts[5] === 'libraries') roots.push(join(data, ...parts.slice(0, 6)))
+  }
+  for (const root of roots) {
+    if (!isInside(root, dir)) continue
+    const parts = relative(root, dir).split(sep)
+    if (parts.length < 3 || parts[1] !== 'examples' || parts.some((part) => part.startsWith('.'))) continue
+    const base = await realpath(root).catch(() => null)
+    const identity = await identifyRoot(dir).catch(() => null)
+    if (!base || !identity || identity.path !== join(base, ...parts)) continue
+    const ino = await realpath(p).catch(() => null)
+    if (ino !== join(identity.path, basename(p))) continue
+    registry.set(id, { dir, identity })
+    return id
+  }
+  return null
 }

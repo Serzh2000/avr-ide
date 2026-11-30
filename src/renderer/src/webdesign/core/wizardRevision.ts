@@ -9,3 +9,10 @@ export function wizardRevision(project: object): string {
   for (let i = 0; i < text.length; i++) hash = BigInt.asUintN(64, (hash ^ BigInt(text.charCodeAt(i))) * 0x100000001b3n)
   return hash.toString(16).padStart(16, '0')
 }
+
+/** У новой страницы сравниваем с заготовкой редактора, у готовой — с результатом мастера. */
+export function pageHasManualChanges<T extends { wizard?: unknown; wizardRevision?: string }>(
+  page: T, blank: () => T, revision: (page: T) => string
+): boolean {
+  return revision(page) !== (page.wizard ? page.wizardRevision : revision(blank()))
+}

@@ -1,5 +1,6 @@
 // Тесты источников плат: без сети, на фикстурах.
 // Запуск: node --import ./src/main/libs/tests/register.mjs --test src/main/boardsources/boardsources.test.ts
+import { coreVersionFromSource } from './core'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
@@ -12,7 +13,16 @@ import type { CatalogSource, CustomSource } from './types'
 // ---------- проверка адреса ----------
 
 test('validateSourceUrl: нормальные адреса', () => {
-  const a = validateSourceUrl('https://espressif.github.io/arduino-esp32/package_esp32_index.json')
+  test('точная версия доступна только из подтверждённого индекса с однозначным архивом', () => {
+  const platform = { architecture: 'esp', version: '1.2.3', url: 'https://example.invalid/esp.zip', archiveFileName: 'esp.zip',
+    checksum: 'SHA-256:' + 'a'.repeat(64), size: '42' }
+  const index = (...platforms: object[]) => ({ packages: [{ name: 'vendor', platforms }] })
+  assert.equal(coreVersionFromSource('vendor:esp', index(platform), [index({ ...platform, version: '9.0.0' })]), '1.2.3')
+  assert.throws(() => coreVersionFromSource('vendor:esp', index(), [index(platform)]), /больше нет/)
+  assert.throws(() => coreVersionFromSource('vendor:esp', index(platform), [index({ ...platform, checksum: 'SHA-256:' + 'b'.repeat(64) })]), /разные архивы/)
+})
+
+const a = validateSourceUrl('https://espressif.github.io/arduino-esp32/package_esp32_index.json')
   assert.deepEqual(a, { ok: true, url: 'https://espressif.github.io/arduino-esp32/package_esp32_index.json', https: true })
   const b = validateSourceUrl('  http://example.com/path/package_x_index.json  ')
   assert.deepEqual(b, { ok: true, url: 'http://example.com/path/package_x_index.json', https: false })
@@ -114,16 +124,15 @@ const catalogFx = [
 ]
 const customFx: CustomSource[] = [{ url: 'https://my.org/p.json', https: true, name: 'My Org', maintainers: ['me'], platforms: [{ id: 'my:arch', name: 'My', latest: '1' }], addedAt: '2026-11-16' }]
 
-test('groupCores: по источникам, Arduino первым, неизвестные в конец', () => {
-  const g = groupCores(
-    [{ id: 'esp32:esp32', name: 'esp32' }, { id: 'arduino:avr', name: 'Arduino AVR Boards' }, { id: 'zzz:zzz', name: 'Z' },
-      { id: 'MiniCore:avr', name: 'MiniCore' }, { id: 'MegaCore:avr', name: 'MegaCore' }, { id: 'my:arch', name: 'My' }],
-    catalogFx, customFx
-  )
-  assert.deepEqual(g.map((x) => x.sourceId), ['_arduino', 'esp32', 'mcud', 'custom:https://my.org/p.json', '_unknown'])
-  assert.deepEqual(g[2].cores.map((c) => c.id), ['MegaCore:avr', 'MiniCore:avr'])
-  assert.equal(g[1].url, 'https://e.io/esp32.json')
-  assert.deepEqual(groupCores([], catalogFx, customFx), [])
+test('groupCores учитывает точную версию и показывает неоднозначное происхождение', () => {
+  const found = [{ id: 'esp32:esp32', name: 'ESP32', latest: '3.1.0' }]
+  const official = { sourceId: 'esp', title: 'Официальный', versions: new Map([['esp32:esp32', new Set(['3.0.0'])]]) }
+  const mirror = { sourceId: 'mirror', title: 'Школа', versions: new Map([['esp32:esp32', new Set(['3.1.0'])]]) }
+  assert.equal(groupCores(found, [mirror])[0].sourceId, 'mirror')
+  assert.equal(groupCores(found, [official, mirror])[0].sourceId, 'mirror')
+  assert.equal(groupCores(found, [{ ...official, versions: mirror.versions }, mirror])[0].sourceId, '_unknown')
+  assert.equal(groupCores(found, [{ ...official, versions: null }, mirror])[0].sourceId, '_unknown')
+  assert.deepEqual(groupCores([], [mirror]), [])
 })
 
 test('searchCatalog: по тегам, ядрам и названиям плат; connected берётся из конфига', () => {
@@ -168,4 +177,18 @@ test('data/boardsources/sources.json: структура и безопаснос
     assert.ok(s.description.length > 10 && !s.description.includes('\n'))
     for (const c of s.cores) assert.match(c.id, /^[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_.-]+$/)
   }
+})
+
+test('одинаковый архив платформы не разрешает подменить архивы инструментов', () => {
+  const host = process.platform === 'win32' ? 'x86_64-mingw32'
+    : process.platform === 'darwin' ? 'x86_64-apple-darwin' : 'x86_64-linux-gnu'
+  const archive = { url: 'https://vendor.example/archive.zip', archiveFileName: 'archive.zip', checksum: 'SHA-256:' + 'a'.repeat(64), size: '1' }
+  const index = (version: string, checksum = archive.checksum) => ({ packages: [{
+    name: 'vendor',
+    platforms: [{ ...archive, architecture: 'arch', version: '1.0.0', toolsDependencies: [{ packager: 'vendor', name: 'compiler', version }] }],
+    tools: [{ name: 'compiler', version, systems: [{ ...archive, checksum, host }] }]
+  }] })
+  assert.equal(coreVersionFromSource('vendor:arch', index('1.0'), [index('1.0')]), '1.0.0')
+  assert.throws(() => coreVersionFromSource('vendor:arch', index('1.0'), [index('2.0')]), /разные инструменты/)
+  assert.throws(() => coreVersionFromSource('vendor:arch', index('1.0'), [index('1.0', 'SHA-256:' + 'b'.repeat(64))]), /разные инструменты/)
 })

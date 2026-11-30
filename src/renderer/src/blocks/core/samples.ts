@@ -1,5 +1,6 @@
 // Программы-образцы из блоков: тесты генератора и проверка сборки (scripts/blocks-compile-check.mts).
 // Покрывают все категории: пины, время, монитор, устройства, условия, циклы, математику, текст, переменные, функции.
+import { BOARDS, type BlocksBoard } from './pins'
 import { STARTER } from './starter'
 
 type J = Record<string, unknown>
@@ -24,6 +25,43 @@ const program = (setup: J | null, loop: J | null, extra: J[] = [], variables: J[
   },
   ...(variables.length ? { variables } : {})
 })
+
+function sonar(trig: string, echo: string): J {
+  return program(null, chain(
+    blk('variables_set', { fields: { VAR: { id: 'd' } }, inputs: { VALUE: blk('sonar_cm', { fields: { TRIG: trig, ECHO: echo } }) } }),
+    blk('controls_if', { extraState: { elseIfCount: 1, hasElse: true }, inputs: {
+      IF0: blk('logic_compare', { fields: { OP: 'LT' }, inputs: { A: get('d'), B: n(10) } }),
+      DO0: blk('io_tone', { fields: { PIN: '4' }, inputs: { FREQ: n(1000), DUR: n(100) } }),
+      IF1: blk('logic_operation', { fields: { OP: 'AND' }, inputs: {
+        A: blk('logic_compare', { fields: { OP: 'GTE' }, inputs: { A: get('d'), B: n(10) } }),
+        B: blk('logic_compare', { fields: { OP: 'LT' }, inputs: { A: get('d'), B: n(30) } })
+      } }),
+      DO1: blk('io_tone', { fields: { PIN: '4' }, inputs: { FREQ: n(500), DUR: n(100) } }),
+      ELSE: blk('io_notone', { fields: { PIN: '4' } })
+    } }),
+    blk('time_delay', { inputs: { MS: n(200) } })
+  ), [], [{ name: 'расстояние', id: 'd' }])
+}
+
+function servoSample(pin: string, analog: string, adcMax = 1023): J {
+  return program(null, chain(
+    blk('servo_write', { fields: { PIN: pin }, inputs: { ANGLE: blk('math_map_range', { inputs: {
+      VALUE: blk('io_analog_read', { fields: { PIN: analog } }), FROM_LOW: n(0), FROM_HIGH: n(adcMax), TO_LOW: n(0), TO_HIGH: n(180)
+    } }) } }),
+    blk('time_delay', { inputs: { MS: n(20) } })
+  ))
+}
+
+function serialSample(pin: string): J {
+  return program(null, blk('controls_if', { inputs: {
+    IF0: blk('serial_available'),
+    DO0: chain(
+      blk('variables_set', { fields: { VAR: { id: 'v' } }, inputs: { VALUE: blk('serial_read_number') } }),
+      blk('io_analog_write', { fields: { PIN: pin }, inputs: { VALUE: blk('math_constrain', { inputs: { VALUE: get('v'), LOW: n(0), HIGH: n(255) } }) } }),
+      blk('serial_println', { inputs: { TEXT: blk('text_join', { extraState: { itemCount: 2 }, inputs: { ADD0: t('Яркость: '), ADD1: get('v') } }) } })
+    )
+  } }), [], [{ name: 'яркость', id: 'v' }])
+}
 
 export const SAMPLES: Record<string, { title: string; json: J; libs?: string[] }> = {
   blink: { title: 'Мигание', json: STARTER as J },
@@ -57,29 +95,11 @@ export const SAMPLES: Record<string, { title: string; json: J; libs?: string[] }
   },
   servo: {
     title: 'Потенциометр крутит сервопривод',
-    json: program(null, chain(
-      blk('servo_write', { fields: { PIN: '9' }, inputs: { ANGLE: blk('math_map_range', { inputs: {
-        VALUE: blk('io_analog_read', { fields: { PIN: 'A0' } }), FROM_LOW: n(0), FROM_HIGH: n(1023), TO_LOW: n(0), TO_HIGH: n(180)
-      } }) } }),
-      blk('time_delay', { inputs: { MS: n(20) } })
-    ))
+    json: servoSample('9', 'A0')
   },
   sonar: {
     title: 'Парктроник',
-    json: program(null, chain(
-      blk('variables_set', { fields: { VAR: { id: 'd' } }, inputs: { VALUE: blk('sonar_cm', { fields: { TRIG: '7', ECHO: '8' } }) } }),
-      blk('controls_if', { extraState: { elseIfCount: 1, hasElse: true }, inputs: {
-        IF0: blk('logic_compare', { fields: { OP: 'LT' }, inputs: { A: get('d'), B: n(10) } }),
-        DO0: blk('io_tone', { fields: { PIN: '4' }, inputs: { FREQ: n(1000), DUR: n(100) } }),
-        IF1: blk('logic_operation', { fields: { OP: 'AND' }, inputs: {
-          A: blk('logic_compare', { fields: { OP: 'GTE' }, inputs: { A: get('d'), B: n(10) } }),
-          B: blk('logic_compare', { fields: { OP: 'LT' }, inputs: { A: get('d'), B: n(30) } })
-        } }),
-        DO1: blk('io_tone', { fields: { PIN: '4' }, inputs: { FREQ: n(500), DUR: n(100) } }),
-        ELSE: blk('io_notone', { fields: { PIN: '4' } })
-      } }),
-      blk('time_delay', { inputs: { MS: n(200) } })
-    ), [], [{ name: 'расстояние', id: 'd' }])
+    json: sonar('7', '8')
   },
   functions: {
     title: 'Функции и деление',
@@ -114,14 +134,7 @@ export const SAMPLES: Record<string, { title: string; json: J; libs?: string[] }
   },
   serial: {
     title: 'Яркость из монитора порта',
-    json: program(null, blk('controls_if', { inputs: {
-      IF0: blk('serial_available'),
-      DO0: chain(
-        blk('variables_set', { fields: { VAR: { id: 'v' } }, inputs: { VALUE: blk('serial_read_number') } }),
-        blk('io_analog_write', { fields: { PIN: '9' }, inputs: { VALUE: blk('math_constrain', { inputs: { VALUE: get('v'), LOW: n(0), HIGH: n(255) } }) } }),
-        blk('serial_println', { inputs: { TEXT: blk('text_join', { extraState: { itemCount: 2 }, inputs: { ADD0: t('Яркость: '), ADD1: get('v') } }) } })
-      )
-    } }), [], [{ name: 'яркость', id: 'v' }])
+    json: serialSample('9')
   },
   dht: {
     title: 'Метеостанция на DHT11',
@@ -134,4 +147,16 @@ export const SAMPLES: Record<string, { title: string; json: J; libs?: string[] }
       blk('time_delay_sec', { inputs: { SEC: n(2) } })
     ))
   }
+}
+
+/** Выводы для нового примера. Пины уже сохранённых блоков не меняются. */
+export function sampleJson(id: string, board: BlocksBoard): J {
+  if (id === 'sonar' && board === 'esp8266') return sonar('12', '14')
+  if (id === 'sonar' && board === 'esp32') return sonar('25', '26')
+  if (id === 'servo' || id === 'serial') {
+    const pwm = BOARDS[board].pwm
+    const pin = pwm.includes('9') ? '9' : pwm[0]
+    return id === 'servo' ? servoSample(pin, BOARDS[board].analog[0], board.startsWith('esp32') ? 4095 : 1023) : serialSample(pin)
+  }
+  return SAMPLES[id].json
 }

@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  var CFG = {"ws":"/ws","rc":5000,"tx":{"online":"Онлайн","offline":"Нет связи","connecting":"Подключение…","on":"Вкл","off":"Выкл","needSsid":"Введите имя сети","sent":"Отправлено на устройство","noconn":"Нет связи с устройством","otaNoFile":"Выберите файл","otaOk":"Загружено, устройство перезапускается","otaErr":"Ошибка загрузки"},"pg":["home","settings"],"b":[{"i":"b_bd_mode","t":"badge","k":"mode","in":0,"out":1},{"i":"b_g_t","t":"gauge","k":"temp","in":0,"out":1,"u":"°C","d":1,"min":-10,"max":50},{"i":"b_s_h","t":"sensor","k":"hum","in":0,"out":1,"u":"%","d":0},{"i":"b_clk","t":"clock","k":"uptime","in":0,"out":1,"cm":"uptime","sec":1,"h12":0,"date":1},{"i":"b_tb","t":"tabs"},{"i":"b_tbl","t":"table","cells":[["1-1","{temp} °C",["temp"]],["2-1","{hum} %",["hum"]],["3-1","{uptime} с",["uptime"]]]},{"i":"b_lg","t":"log","k":"logline","in":0,"out":1,"n":50},{"i":"b_faq2_l","t":"list","cells":[["0","Подставляет {temp} из переменных",["temp"]]]},{"i":"b_about","t":"modal"},{"i":"b_wf","t":"wifisetup","vs":"wifi_ssid","vp":"wifi_pass","vv":"wifi_save"},{"i":"b_ota1","t":"ota","u":"/update"}]};
+  var CFG = {"ws":"/ws","commandBytes":512,"rc":5000,"tx":{"online":"Онлайн","offline":"Нет связи","connecting":"Подключение…","on":"Вкл","off":"Выкл","needSsid":"Введите имя сети","sent":"Отправлено на устройство","noconn":"Нет связи с устройством","otaNoFile":"Выберите файл","otaOk":"Загружено, устройство перезапускается","otaErr":"Ошибка загрузки","tooLong":"Слишком длинный текст. Сократите его.","applied":"Устройство приняло значение","rejected":"Устройство отклонило команду","busy":"Устройство занято. Повторите ввод.","noReply":"Устройство не подтвердило изменение"},"pg":["home","settings"],"b":[{"i":"b_bd_mode","t":"badge","k":"mode","in":0,"out":1},{"i":"b_g_t","t":"gauge","k":"temp","in":0,"out":1,"u":"°C","d":1,"min":-10,"max":50},{"i":"b_s_h","t":"sensor","k":"hum","in":0,"out":1,"u":"%","d":0},{"i":"b_clk","t":"clock","k":"uptime","in":0,"out":1,"cm":"uptime","sec":1,"h12":0,"date":1},{"i":"b_tb","t":"tabs"},{"i":"b_tbl","t":"table","cells":[["1-1","{temp} °C",["temp"]],["2-1","{hum} %",["hum"]],["3-1","{uptime} с",["uptime"]]]},{"i":"b_lg","t":"log","k":"logline","in":0,"out":1,"n":50},{"i":"b_faq2_l","t":"list","cells":[["0","Подставляет {temp} из переменных",["temp"]]]},{"i":"b_about","t":"modal"},{"i":"b_wf","t":"wifisetup","key":"wf"},{"i":"b_ota1","t":"ota","u":"/update"}]};
   var tx = CFG.tx;
   var root = document.documentElement;
   var q = function (s, r) { return (r || document).querySelector(s); };
@@ -32,19 +32,21 @@
   function cv(c, v) { return c.num ? Number(v) : v; }
   function throttle(fn, ms) {
     var last = 0, tm = 0, pend;
-    return function (v) {
+    function sendThrottled(v) {
       var now = Date.now();
       clearTimeout(tm);
       if (now - last >= ms) { last = now; fn(v); }
       else { pend = v; tm = setTimeout(function () { last = Date.now(); fn(pend); }, ms - (now - last)); }
-    };
+    }
+    sendThrottled.cancel = function () { clearTimeout(tm); pend = undefined; last = 0; };
+    return sendThrottled;
   }
 
   /* ---------- WebSocket ---------- */
   var H = Object.create(null);
   function on(k, fn) { if (!k) return; (H[k] = H[k] || []).push(fn); }
   function emit(k, v, st) { var l = H[k]; if (l) for (var i = 0; i < l.length; i++) l[i](v, st); }
-  var ws = null, isOpen = false, delay = 500;
+  var ws = null, isOpen = false, delay = 500, serial = 0, acks = Object.create(null);
   function setStatus(s) {
     var el = document.getElementById('wd-status');
     if (!el) return;
@@ -52,9 +54,24 @@
     var sp = q('span', el);
     if (sp) sp.textContent = tx[s];
   }
-  function send(k, v) {
-    if (!k || !ws || !isOpen) return false;
-    try { ws.send(JSON.stringify({ t: 'set', k: k, v: v })); return true; } catch (e) { return false; }
+  function send(k, v, hold, done) {
+    return transmit(hold ? 'hold' : 'set', k, v, done);
+  }
+  function transmit(t, k, v, done) {
+    var n = done ? ++serial : 0;
+    var body = JSON.stringify({ t: t, n: n, k: k, v: v });
+    if (new TextEncoder().encode(body).length > CFG.commandBytes) { if (done) done(tx.tooLong); return false; }
+    if (!k || !ws || !isOpen) { if (done) done(tx.noconn); return false; }
+    try { ws.send(body); } catch (e) { if (done) done(tx.noconn); return false; }
+    if (done) acks[n] = { done: done, timer: setTimeout(function () { finish(n, tx.noReply); }, 3000) };
+    return true;
+  }
+  function finish(n, message) {
+    var pending = acks[n];
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    delete acks[n];
+    pending.done(message);
   }
   function retry() { setTimeout(connect, delay); delay = Math.min(delay * 2, CFG.rc); }
   function connect() {
@@ -62,7 +79,12 @@
     try { ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + CFG.ws); }
     catch (e) { setStatus('offline'); retry(); return; }
     ws.onopen = function () { isOpen = true; delay = 500; setStatus('online'); };
-    ws.onclose = function () { isOpen = false; setStatus('offline'); retry(); };
+    ws.onclose = function () {
+      isOpen = false; setStatus('offline');
+      for (var n in acks) finish(n, tx.noconn);
+      document.dispatchEvent(new Event('wd-disconnect'));
+      retry();
+    };
     ws.onerror = function () { try { ws.close(); } catch (e) {} };
     ws.onmessage = function (ev) {
       var m;
@@ -71,6 +93,15 @@
       if (m.t === 'state' && m.v && typeof m.v === 'object') {
         for (var k in m.v) if (Object.prototype.hasOwnProperty.call(m.v, k)) emit(k, m.v[k], true);
       } else if (m.t === 'set' && typeof m.k === 'string') emit(m.k, m.v, false);
+      else if (m.t === 'ack') {
+        var message = m.ok ? tx.applied : m.e === 'busy' ? tx.busy : tx.rejected;
+        if (m.n) finish(m.n, message);
+        else if (!m.ok) {
+          var status = document.getElementById('wd-status');
+          var detail = status && q('span', status);
+          if (detail) detail.textContent = message;
+        }
+      }
     };
   }
 
@@ -152,11 +183,12 @@
     });
   };
   INIT.wifisetup = function (c, el, r) {
-    var s = r('s'), p = r('p'), msg = r('msg'), go = r('go');
+    var s = r('s'), p = r('p'), msg = r('msg'), go = r('go'), edit = 0;
     function run() {
       if (!s.value) { msg.textContent = tx.needSsid; return; }
-      if (send(c.vs, s.value) && send(c.vp, p.value) && send(c.vv, true)) msg.textContent = tx.sent;
-      else msg.textContent = tx.noconn;
+      var attempt = ++edit;
+      msg.textContent = '';
+      transmit('wifi', c.key, [s.value, p.value], function (text) { if (attempt === edit) msg.textContent = text; });
     }
     /* не полагаемся на встроенную отправку формы: в песочнице превью она запрещена */
     el.addEventListener('submit', function (e) { e.preventDefault(); run(); });
@@ -169,11 +201,17 @@
       if (busy) return;
       var file = f.files && f.files[0];
       if (!file) { msg.textContent = tx.otaNoFile; return; }
+      var target;
+      try { target = new URL(c.u, location.href); } catch (e) { msg.textContent = tx.otaErr; return; }
+      if (!/^\/(?!\/)[A-Za-z0-9_./-]{1,40}$/.test(c.u) || c.u.indexOf('..') !== -1 || target.origin !== location.origin) {
+        msg.textContent = tx.otaErr;
+        return;
+      }
       var fd = new FormData();
       fd.append('firmware', file, file.name);
       var x = new XMLHttpRequest();
       busy = true; msg.textContent = '';
-      x.open('POST', c.u);
+      x.open('POST', target.href);
       x.upload.onprogress = function (ev) { if (ev.lengthComputable) bar.style.width = (ev.loaded / ev.total * 100) + '%'; };
       x.onload = function () { busy = false; msg.textContent = (x.status >= 200 && x.status < 300) ? tx.otaOk : tx.otaErr + ' (' + x.status + ')'; };
       x.onerror = function () { busy = false; msg.textContent = tx.otaErr; };

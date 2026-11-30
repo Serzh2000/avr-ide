@@ -6,6 +6,7 @@ import { parseOptions, safeHref, sanitizeCss, sanitizeHtml } from './sanitize'
 import { identProblem, isBlockId, isColor, isSafeImageSrc, utf8Length, has } from './escape'
 import { walk } from './factory'
 import { checkPin, pwmMax } from './pins'
+import { controlNeedsPassword, decimalInt, drivePins, padRelease, panelPasswordValid } from './cppControl'
 import type { PinRole } from './pins'
 import { generateSite } from './site'
 import type { Block, Issue, SiteOutput, WdProject } from './types'
@@ -20,7 +21,7 @@ export const SIZE_LIMITS = {
 
 const COLOR_FIELDS = ['bg', 'color', 'darkBg', 'darkColor', 'borderColor'] as const
 
-export function validate(p: WdProject, site?: SiteOutput, standalone = false): Issue[] {
+export function validate(p: WdProject, site?: SiteOutput, standalone = false, fqbn?: string): Issue[] {
   const out: Issue[] = []
   const err = (code: string, message: string, extra: Partial<Issue> = {}): void => {
     out.push({ severity: 'error', code, message, ...extra })
@@ -42,10 +43,15 @@ export function validate(p: WdProject, site?: SiteOutput, standalone = false): I
   if (p.platform === 'esp32' && (!Number.isInteger(d.pwmBits) || d.pwmBits < 1 || d.pwmBits > 16))
     err('pwm-bits', 'Разрядность PWM ESP32: 1–16')
   const w = p.wifi
-  if (p.wifi.mode === 'sta' && !w.ssid) warn('wifi-ssid', 'Не задан SSID сети — устройство поднимет точку доступа')
+  if (w.mode === 'sta' && !w.ssid) warn('wifi-ssid', 'Введите имя сети или настройте защищённую резервную точку доступа.')
   if (w.ssid.length > 32 || w.apSsid.length > 32) err('wifi-ssid-len', 'SSID длиннее 32 символов')
   if (w.password && (w.password.length < 8 || w.password.length > 63)) err('wifi-pass-len', 'Пароль WiFi: 8–63 символа')
   if (w.apPassword && (w.apPassword.length < 8 || w.apPassword.length > 63)) err('ap-pass-len', 'Пароль точки доступа: пусто или 8–63 символа')
+  if (w.mode === 'sta' && w.fallbackAp && (!w.apSsid.trim() || !panelPasswordValid(p))) {
+    err('ap-fallback', 'Придумайте имя и отдельный пароль резервной сети. Пароль — от 8 до 63 латинских букв, цифр или знаков.')
+  }
+  if ((!!p.wifi.apPassword || controlNeedsPassword(p)) && !panelPasswordValid(p)) err('panel-password', 'Придумайте отдельный пароль панели для этого устройства (8–63 латинских букв, цифр или знаков).')
+  if (p.device.drive && !drivePins(p)) err('drive-pins', 'Приводу нужны две кнопки удержания на разных цифровых выходах и пауза 500–30000 мс.')
   if (!w.apSsid) err('ap-ssid', 'Не задан SSID точки доступа')
   if (!/^[A-Za-z0-9-]{1,32}$/.test(w.hostname)) err('hostname', 'Имя хоста: 1–32 символа из латиницы, цифр и -')
   }
@@ -60,8 +66,8 @@ export function validate(p: WdProject, site?: SiteOutput, standalone = false): I
     if (s !== '') {
       const bad =
         (v.type === 'bool' && s !== 'true' && s !== 'false') ||
-        (v.type === 'int' && !/^-?\d+$/.test(s)) ||
-        (v.type === 'float' && !Number.isFinite(Number(s)))
+        (!v.external && v.type === 'int' && decimalInt(s) === null) ||
+        (v.type === 'float' && !Number.isFinite(Math.fround(Number(s))))
       if (bad) err('var-init', `Переменная «${v.name}»: начальное значение «${v.init}» не подходит типу ${v.type}`, { variable: v.name })
     }
   }
@@ -80,7 +86,9 @@ export function validate(p: WdProject, site?: SiteOutput, standalone = false): I
   // ---- блоки ----
   const ids = new Map<string, number>()
   const used = new Set<string>()
-  const pinUse = new Map<number, Array<{ dir: string; mode: string; id: string }>>()
+  const pinUse = new Map<number, Array<{ dir: string; mode: string; invert: boolean; id: string }>>()
+  const holdUse = new Map<string, string>()
+  const writable = new Map<string, { hold: string[]; set: string[] }>()
   let nBlocks = 0
   walk(p.blocks, (b: Block, parent: Block | null, depth: number) => {
     nBlocks++
@@ -176,10 +184,27 @@ export function validate(p: WdProject, site?: SiteOutput, standalone = false): I
         if (rv.type !== 'String') err('var-type', `Блок «${b.id}»: «${r.name}» должна быть String`, { ...at, variable: r.name })
       } else if (r.prop === 'varSave' && rv.type !== 'bool') err('var-type', `Блок «${b.id}»: «${r.name}» должна быть bool`, { ...at, variable: r.name })
     }
-    if (b.type === 'wifisetup' && !(pr.varSsid && pr.varPass && pr.varSave)) err('wifi-vars', `Блок «${b.id}»: выберите переменные SSID, пароля и флага «сохранить»`, at)
+    if (b.type === 'wifisetup') {
+      if (!(pr.varSsid && pr.varPass && pr.varSave) || new Set([pr.varSsid, pr.varPass, pr.varSave]).size !== 3)
+        err('wifi-vars', `Блок «${b.id}»: выберите три разные переменные для имени сети, пароля и команды сохранения`, at)
+      if (p.wifi.mode !== 'ap' || !panelPasswordValid(p))
+        err('wifi-portal', 'Для настройки Wi-Fi выберите режим точки доступа и задайте отдельный пароль для этого устройства.', at)
+    }
 
     // привязки
     const bd = b.binding
+    if ((bd.kind === 'var' && bd.direction !== 'toUi') || (bd.kind === 'pin' && bd.direction === 'toPin')) {
+      const key = bd.kind === 'var' ? bd.variable : 'gpio' + bd.pin
+      const hold = b.type === 'pad' || (b.type === 'button' && b.props.action !== 'send')
+      const uses = writable.get(key) ?? { hold: [], set: [] }
+      uses[hold ? 'hold' : 'set'].push(b.id)
+      writable.set(key, uses)
+      if (hold) {
+        const idle = b.type === 'pad' ? padRelease(b) : 'false'
+        if (holdUse.has(key) && holdUse.get(key) !== idle) err('hold-release', 'У элементов одного выхода должны совпадать команды остановки.', at)
+        holdUse.set(key, idle)
+      }
+    }
     const rule = bindRule(b.type)
     if (bd.kind !== 'none' && !rule) err('bind-unsupported', `Блок «${b.id}» (${BLOCKS[b.type].title}) не поддерживает привязки`, at)
     else if (bd.kind === 'var' && rule) {
@@ -195,9 +220,9 @@ export function validate(p: WdProject, site?: SiteOutput, standalone = false): I
       if (!pr2) err('pin-dir', `Блок «${b.id}»: направление «${bd.direction}» для пина не подходит`, at)
       else if (!pr2.modes.includes(bd.mode)) err('pin-mode', `Блок «${b.id}»: режим «${bd.mode}» для пина не подходит`, at)
       const role: PinRole = bd.direction === 'toPin' ? (bd.mode === 'analog' ? 'out-pwm' : 'out-digital') : bd.mode === 'analog' ? 'in-analog' : 'in-digital'
-      for (const pp of checkPin(p.platform, bd.pin, role)) out.push({ severity: pp.severity, code: pp.code, message: `Блок «${b.id}»: ${pp.message}`, blockId: b.id })
+      for (const pp of checkPin(p.platform, bd.pin, role, fqbn)) out.push({ severity: pp.severity, code: pp.code, message: `Блок «${b.id}»: ${pp.message}`, blockId: b.id })
       const l = pinUse.get(bd.pin) ?? []
-      l.push({ dir: bd.direction, mode: bd.mode, id: b.id })
+      l.push({ dir: bd.direction, mode: bd.mode, invert: !!bd.invert, id: b.id })
       pinUse.set(bd.pin, l)
       const pwmRange = pwmMax(p.platform, d.pwmBits)
       if (b.type === 'slider' && bd.mode === 'analog' && Number(pr.max) > pwmRange)
@@ -208,6 +233,11 @@ export function validate(p: WdProject, site?: SiteOutput, standalone = false): I
   })
   for (const [id, c] of ids) if (c > 1) err('id-duplicate', `id «${id}» используется ${c} раза`, { blockId: id })
 
+  for (const { hold, set } of writable.values()) {
+    if (!hold.length || !set.length) continue
+    for (const id of [...hold, ...set]) err('hold-set-conflict', 'У одного выхода одновременно есть удержание и обычное управление (' + [...hold, ...set].join(', ') + '). Выберите разные выходы.', { blockId: id })
+  }
+
   // конфликты пинов
   const analogOut: number[] = []
   for (const [pin, uses] of pinUse) {
@@ -215,6 +245,7 @@ export function validate(p: WdProject, site?: SiteOutput, standalone = false): I
     const dirs = new Set(uses.map((u) => u.dir))
     if (modes.size > 1) err('pin-conflict', `GPIO${pin}: используется и как digital, и как analog`, { blockId: uses[0].id })
     if (dirs.size > 1) err('pin-conflict', `GPIO${pin}: используется и как выход, и как вход`, { blockId: uses[0].id })
+    if (uses.some((u) => u.invert !== uses[0].invert)) err('pin-polarity', `GPIO${pin}: у привязок разная полярность`, { blockId: uses[0].id })
     if (uses.some((u) => u.dir === 'toPin' && u.mode === 'analog')) analogOut.push(pin)
   }
   if (p.platform === 'esp32' && analogOut.length > 16) err('pwm-channels', 'На ESP32 не более 16 PWM-каналов (LEDC)')

@@ -11,6 +11,7 @@ export interface PackInfo {
   /** vendor:arch, например esp32:esp32 */
   coreId: string
   version: string
+  indexUrl?: string
   origin: 'bundled' | 'external'
   /** Где лежит (для встроенных — пусто) */
   where: string

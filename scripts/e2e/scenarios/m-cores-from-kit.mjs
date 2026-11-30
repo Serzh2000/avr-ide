@@ -1,9 +1,35 @@
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ROOT } from '../lib/app.mjs'
 import { assert, assertEq, assertIncludes, readText } from '../lib/kit.mjs'
 import { sleep } from '../lib/cdp.mjs'
+
+function runCli(cli, args, env, timeout) {
+  return new Promise((resolve, reject) => {
+    const group = process.platform !== 'win32'
+    const child = spawn(cli, args, { env, detached: group, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = '', stderr = '', expired = false
+    child.stdout.setEncoding('utf8').on('data', (data) => { stdout += data })
+    child.stderr.setEncoding('utf8').on('data', (data) => { stderr += data })
+    const timer = setTimeout(() => {
+      expired = true
+      if (!child.pid) return
+      if (group) { try { process.kill(-child.pid, 'SIGKILL') } catch { child.kill() } }
+      else {
+        const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+        killer.once('error', () => child.kill())
+        killer.once('close', (code) => { if (code !== 0) child.kill() })
+      }
+    }, timeout)
+    child.once('error', (error) => { clearTimeout(timer); reject(error) })
+    child.once('close', (status) => {
+      clearTimeout(timer)
+      if (expired) reject(new Error('arduino-cli ' + args[0] + ' не завершился вовремя.\n' + (stdout + stderr).slice(-4000)))
+      else resolve({ status, stdout, stderr })
+    })
+  })
+}
 
 const BLINK = 'void setup() {\n  pinMode(LED_BUILTIN, OUTPUT);\n}\n\nvoid loop() {\n  digitalWrite(LED_BUILTIN, HIGH);\n  delay(500);\n  digitalWrite(LED_BUILTIN, LOW);\n  delay(500);\n}\n'
 
@@ -54,7 +80,7 @@ export default {
     await page.fill('[data-testid=wz-search]', 'nodemcu')
     await page.click('[data-testid=wz-board][data-fqbn="esp8266:esp8266:nodemcuv2"]')
     await page.waitFor(`!!document.querySelector('[data-testid=wz-kit]')`, { timeout: 20000, what: 'комплект ESP8266 предложен' })
-    assertIncludes(await page.text('[data-testid=wz-kit]'), 'адрес пакетов', 'для ESP говорится, что будет добавлен адрес пакетов')
+    assertIncludes(await page.text('[data-testid=wz-kit]'), 'https://arduino.esp8266.com/stable/package_esp8266com_index.json', 'показан точный адрес пакетов ESP8266')
     await page.click('[data-testid=wz-install-pack]')
     await waitInstalled(page, log, 'ESP8266')
     assert(existsSync(join(app.ard.data, 'packages', 'esp8266', 'hardware', 'esp8266', '3.1.2')), 'ядро esp8266 3.1.2 установлено')
@@ -84,13 +110,14 @@ export default {
     // 5. Независимая проверка: тот же arduino-cli (без сети) видит оба ядра и собирает скетч для Uno
     const cli = join(ROOT, 'resources', 'arduino-cli.exe')
     const env = { ...process.env, ARDUINO_DIRECTORIES_DATA: app.ard.data, ARDUINO_DIRECTORIES_USER: app.ard.user, ARDUINO_DIRECTORIES_DOWNLOADS: app.ard.dl, ARDUINO_NETWORK_PROXY: 'http://127.0.0.1:1' }
-    const list = spawnSync(cli, ['core', 'list'], { env, encoding: 'utf8' })
+    const list = await runCli(cli, ['core', 'list'], env, 45_000)
+    assertEq(list.status, 0, 'core list: ' + (list.stdout + list.stderr).slice(-400))
     assertIncludes(list.stdout, 'arduino:avr', 'core list: avr')
     assertIncludes(list.stdout, 'esp8266:esp8266', 'core list: esp8266')
     const sk = join(app.tmp, 'UnoKit')
     mkdirSync(sk, { recursive: true })
     writeFileSync(join(sk, 'UnoKit.ino'), BLINK)
-    const c = spawnSync(cli, ['compile', '--fqbn', 'arduino:avr:uno', sk], { env, encoding: 'utf8' })
+    const c = await runCli(cli, ['compile', '--fqbn', 'arduino:avr:uno', sk], env, 180_000)
     assertEq(c.status, 0, 'компиляция Uno без сети: ' + (c.stdout + c.stderr).slice(-400))
     assert(/использует|uses/i.test(c.stdout), 'размер скетча для Uno в выводе')
   }

@@ -59,7 +59,7 @@ export function checkDependencies(action: 'auto' | 'build' | 'scan' | 'install' 
       if (!plan.profile && (manual || auto) && !useBuild.getState().busy &&
           (plan.install.length || plan.needsIndex || choice || action === 'refresh')) {
         const done = await useBuild.getState().run(
-          window.api.libs.restoreDependencies(root, fqbn, action === 'refresh', choice),
+          () => window.api.libs.restoreDependencies(root, fqbn, action === 'refresh', choice),
           'lib-install', 'Восстановление библиотек скетча…'
         )
         void refreshLibs()

@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { SAMPLES, sketchFromJson } from '../src/renderer/src/blocks/core/index'
+import { SAMPLES, sampleJson, sketchFromJson } from '../src/renderer/src/blocks/core/index'
 import type { BlocksBoard } from '../src/renderer/src/blocks/core/index'
 import { findArchShadowed, pinArgs } from '../src/main/libs/shadowing'
 
@@ -23,6 +23,10 @@ const arg = (name: string): string | undefined => {
 }
 const keys = (arg('boards') ?? 'uno,esp32,esp8266,pico').split(',').map((s) => s.trim())
 const only = arg('only')
+if (process.argv.includes('--only') && (!only || only.startsWith('--'))) throw new Error('После --only укажите имя примера.')
+const samples = Object.keys(SAMPLES).filter((name) => !only || name === only)
+if (!samples.length) throw new Error(`Пример блоков «${only}» не найден.`)
+for (const key of keys) if (!BOARDS[key]) throw new Error(`Неизвестная плата «${key}».`)
 const exe = process.platform === 'win32' ? 'arduino-cli.exe' : 'arduino-cli'
 const local = join(process.cwd(), 'resources', exe)
 const cli = existsSync(local) ? local : exe
@@ -37,13 +41,11 @@ let total = 0
 try {
   for (const key of keys) {
     const b = BOARDS[key]
-    if (!b) throw new Error(`неизвестная плата ${key}`)
     const pins = pinArgs(await findArchShadowed(libRoots, b.fqbn.split(':')[1]))
-    for (const [name, s] of Object.entries(SAMPLES)) {
-      if (only && name !== only) continue
+    for (const name of samples) {
       const dir = join(tmp, key, `blocks_${name}`)
       mkdirSync(dir, { recursive: true })
-      const r = sketchFromJson(s.json, b.board)
+      const r = sketchFromJson(sampleJson(name, b.board), b.board)
       writeFileSync(join(dir, `blocks_${name}.ino`), r.code)
       const c = spawnSync(cli, ['compile', '--fqbn', b.fqbn, ...pins, dir], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
       total++

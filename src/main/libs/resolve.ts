@@ -56,6 +56,7 @@ export interface CatalogEntry {
   version?: string
   author?: string
   sentence?: string
+  depends?: string[]
   architectures: string[]
   /** Корень, относительно которого записаны include (src для recursive-раскладки, иначе папка библиотеки). */
   includeRoot: string
@@ -134,6 +135,7 @@ function readEntry(dir: string, location: CatalogEntry['location'], platform?: s
     version: props.version,
     author: props.author?.replace(/\s*<[^>]*>/g, ''),
     sentence: props.sentence,
+    depends: props.depends?.split(/,(?![^()]*\))/).map((part) => part.trim()).filter(Boolean),
     architectures: (props.architectures || '*').split(',').map((s) => s.trim()).filter(Boolean),
     includeRoot,
     location,
@@ -199,23 +201,56 @@ export function buildCatalog(roots: Roots, platformFilter: Set<string> | null): 
   return { signature: sigParts.join('|'), entries }
 }
 
-export function libraryAvailability(roots: Roots, fqbn: string, includes: string[], declared: DependencyRequest[] = []): { availableHeaders: Set<string>; installed: Map<string, string> } {
+export function arduinoLibraryRoots(user?: string, data?: string): Roots {
+  const userLibraryDirs = [user, data].filter((dir): dir is string => !!dir).map((dir) => join(dir, 'libraries'))
+  return { userLibraryDirs, dataDirs: data ? [data] : [] }
+}
+
+export function libraryAvailability(roots: Roots, fqbn: string, includes: string[], declared: DependencyRequest[] = []): { availableHeaders: Set<string>; installed: Map<string, string>; declaredLibraries: CatalogEntry[]; providers: Map<string, Set<string>>; installedDependencies: Map<string, string[]> } {
   const p = fqbnPlatform(fqbn)
   // Для проверки после установки нужен свежий снимок; кэш подсказок живёт две секунды.
   const entries = buildCatalog(roots, p ? new Set([p.key]) : null).entries.filter((e) => archOk(e, p?.arch ?? null))
-  const availableHeaders = new Set(includes.filter((header) => entries.some((entry) => {
-    try { return statSync(join(entry.includeRoot, header)).isFile() } catch { return false }
-  })))
-  const installed = new Map<string, string>()
-  const requested = new Map(declared.map((d) => [d.name.toLowerCase(), d.version]))
-  for (const e of entries) {
-    const key = e.name.toLowerCase()
-    const version = e.version ?? ''
-    const current = installed.get(key)
-    if (current === undefined || (current !== requested.get(key)
-      && (version === requested.get(key) || compareLibraryVersions(version, current) > 0))) installed.set(key, version)
+  const availableHeaders = new Set<string>()
+  const providers = new Map<string, Set<string>>()
+  for (const header of includes) for (const entry of entries) {
+    try {
+      if (!statSync(join(entry.includeRoot, header)).isFile()) continue
+      availableHeaders.add(header)
+      const names = providers.get(header) ?? new Set<string>()
+      names.add(entry.name.toLowerCase())
+      providers.set(header, names)
+    } catch { /* В этой библиотеке нет заголовка. */ }
   }
-  return { availableHeaders, installed }
+  const requested = new Map(declared.map((d) => [d.name.toLowerCase(), d.version]))
+  const candidates = new Map<string, CatalogEntry[]>()
+  for (const entry of entries) {
+    const key = entry.name.toLowerCase()
+    const list = candidates.get(key) ?? []
+    list.push(entry)
+    candidates.set(key, list)
+  }
+  const installed = new Map<string, string>()
+  const declaredLibraries: CatalogEntry[] = []
+  const installedDependencies = new Map<string, string[]>()
+  for (const [key, list] of candidates) {
+    const wanted = requested.get(key)
+    const version = (entry: CatalogEntry): string => entry.version ?? ''
+    list.sort((a, b) => Number(!!wanted && version(b) === wanted) - Number(!!wanted && version(a) === wanted)
+      || compareLibraryVersions(version(b), version(a)) || a.dir.localeCompare(b.dir, 'en'))
+    const chosen = list[0]
+    installed.set(key, version(chosen))
+    if (chosen.depends?.length) installedDependencies.set(key, chosen.depends)
+    if (requested.has(key) && (!wanted || version(chosen) === wanted)) declaredLibraries.push(chosen)
+  }
+  return { availableHeaders, installed, declaredLibraries, providers, installedDependencies }
+}
+
+export function missingPinnedLibraries(declared: DependencyRequest[], available: ReturnType<typeof libraryAvailability>): string[] {
+  const selected = new Set(available.declaredLibraries.map((lib) => `${lib.name.toLowerCase()}@${lib.version}`))
+  return declared.filter((lib) => lib.version && !selected.has(`${lib.name.toLowerCase()}@${lib.version}`)).map((lib) => {
+    const found = available.installed.get(lib.name.toLowerCase())
+    return `${lib.name}: нужна версия ${lib.version}, ${found ? 'установлена ' + found : 'подходящая библиотека не установлена'}`
+  })
 }
 
 /** Заголовки библиотеки (лениво): относительный путь от includeRoot. */

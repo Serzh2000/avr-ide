@@ -3,8 +3,30 @@ import assert from 'node:assert/strict'
 import * as wd from '../core/index'
 import * as ui from '../../uibuilder/core/index'
 import { wizardRevision } from '../core/wizardRevision'
+import { parseSketch } from '../../uibuilder/sketch/parse'
 
 const PLATFORMS: wd.Platform[] = ['esp32', 'esp8266', 'pico-w']
+
+test('мастер выбирает вход АЦП для платы и отклоняет GPIO16 на ESP32 DevKit', () => {
+  const spec = wd.defaultWizardSpec('esp32')
+  spec.items = [{ id: 'sensor1', kind: 'sensor', label: 'Датчик', link: { kind: 'pin', pin: 16 } }]
+  assert.equal(wd.suggestPin('esp32', 'in-analog', new Set()), 32)
+  assert.ok(wd.wizardProblems(spec, 'esp32').some((p) => p.step === 'links'))
+  const s3 = 'esp32:esp32:esp32s3'
+  assert.equal(wd.suggestPin('esp32', 'in-analog', new Set(), s3), 4)
+  spec.items[0].link = { kind: 'pin', pin: 6 }
+  assert.deepEqual(wd.wizardProblems(spec, 'esp32', null, s3), [])
+})
+
+test('мастер проверяет видимость выбранной переменной в заголовке', () => {
+  const spec = wd.defaultWizardSpec('esp32')
+  spec.target = 'espui'
+  spec.items = [{ id: 'sensor1', kind: 'sensor', label: 'Датчик', link: { kind: 'var', name: 'temperature', existing: true } }]
+  const late = parseSketch('#include "ui_generated.h"\nfloat temperature;\nvoid setup() {}\nvoid loop() {}')
+  assert.match(wd.wizardProblems(spec, 'esp32', late)[0].text, /строке 2.*строки 1/)
+  const visible = parseSketch('float temperature;\n#include "ui_generated.h"\nvoid setup() {}\nvoid loop() {}')
+  assert.deepEqual(wd.wizardProblems(spec, 'esp32', visible), [])
+})
 
 test('мастер: оба конструктора читают все 25 сохранённых элементов', () => {
   const spec = wd.defaultWizardSpec('esp32')
@@ -45,6 +67,7 @@ test('мастер: каждый готовый набор даёт проект
       const spec = starter(platform, st.id)
       assert.deepEqual(wd.wizardProblems(spec), [], `${platform}/${st.id}`)
       const p = wd.buildFromWizard(spec, platform)
+      p.wifi.apPassword = 'test-wizard-panel-785'
       const errs = wd.validate(p).filter((i) => i.severity === 'error')
       assert.deepEqual(errs.map((e) => e.message), [], `${platform}/${st.id}`)
       assert.equal(wd.allBlocks(p).filter((b) => b.binding.kind !== 'none').length, st.kinds.length)
@@ -85,4 +108,46 @@ test('мастер: понятные проблемы — один пин два
   assert.ok(pr.some((p) => p.step === 'links' && /одному пину/.test(p.text)))
   assert.ok(pr.some((p) => p.step === 'wifi' && /8 символов/.test(p.text)))
   assert.deepEqual(wd.parseWizardSpec({ items: [{ kind: 'nope' }], accent: 'x' }, 'esp32')?.items, [])
+})
+
+test('мастер: длинное имя переменной скетча сохраняется в обоих конструкторах', () => {
+  const spec = starter('esp32', 'light')
+  const link = { kind: 'var' as const, name: 'lampStateForTheClassroomNextToThePhysicsLaboratory', existing: true }
+  spec.items[0].link = link
+  const web = wd.parseProject(wd.serializeProject(wd.buildFromWizard(spec, 'esp32')))
+  const panel = ui.parseProject(ui.serializeProject(ui.buildUiFromWizard(spec, 'esp32')))
+  assert.ok(web.ok && panel.ok)
+  assert.deepEqual(web.project.wizard?.items[0].link, link)
+  assert.deepEqual(panel.project.wizard?.items[0].link, link)
+})
+
+test('штатная секция новой страницы не требует подтверждения замены', async () => {
+  const { createDefaultProject } = await import('../core/factory')
+  const { pageHasManualChanges, wizardRevision } = await import('../core/wizardRevision')
+  const blank = () => createDefaultProject('esp32')
+  const draft = blank()
+  assert.ok(draft.blocks.length)
+  assert.equal(pageHasManualChanges(draft, blank, wizardRevision), false)
+  draft.wifi.apSsid = 'Моя сеть'
+  assert.equal(pageHasManualChanges(draft, blank, wizardRevision), true)
+})
+
+test('ESP32-C3 получает только GPIO с разъёма DevKitM-1', () => {
+  const fqbn = 'esp32:esp32:esp32c3:CDCOnBoot=cdc'
+  const spec = wd.defaultWizardSpec('esp32')
+  spec.items = wd.starterItems('esp32', wd.WIZ_STARTERS.find((s) => s.id === 'light')!, fqbn)
+  assert.deepEqual(spec.items.map((item) => item.link), [{ kind: 'pin', pin: 4 }, { kind: 'pin', pin: 6 }])
+  spec.items[1].link = { kind: 'pin', pin: 13 }
+  assert.ok(wd.wizardProblems(spec, 'esp32', null, fqbn).some((issue) => /13/.test(issue.text)))
+})
+
+test('сохранённая привязка к переменной из другой ветки недоступна', () => {
+  const spec = wd.defaultWizardSpec('esp32')
+  const sensor = wd.newWizItem('esp32', 'sensor', [])
+  sensor.link = { kind: 'var', name: 'temperature', existing: true }
+  spec.items = [sensor]
+  const src = '#ifdef ESP8266\nfloat temperature;\n#endif\nvoid setup() {}\nvoid loop() {}'
+  assert.ok(wd.wizardProblems(spec, 'esp32', parseSketch(src, 'esp32')).some((issue) => issue.step === 'links'))
+  assert.ok(!wd.wizardProblems(spec, 'esp8266', parseSketch(src, 'esp8266')).some((issue) => issue.step === 'links'))
+  assert.ok(wd.wizardProblems(spec, 'esp32', parseSketch(src.replace('ESP8266', 'CUSTOM_MACRO'), 'esp32')).some((issue) => issue.step === 'links'))
 })

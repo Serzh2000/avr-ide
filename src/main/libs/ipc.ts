@@ -1,5 +1,4 @@
 import { app, ipcMain, shell } from 'electron'
-import { spawn } from 'child_process'
 import { join } from 'path'
 import { findCli } from '../cli/binary'
 import type { CliResult } from '../cli/types'
@@ -12,6 +11,7 @@ import { lstat } from 'node:fs/promises'
 import { basename } from 'node:path'
 import { isFqbn, isLibName } from '../cli/validate'
 import { startAsyncOp } from '../cli/ipc'
+import { arduinoDirectories } from '../cli/config-dirs'
 import { dependencyArgument } from './dependencies'
 import { planProjectDependencies, readLibraryRequests } from './project-dependencies'
 import { bundledArchive } from './bundled'
@@ -27,34 +27,6 @@ const FQBN_RE = /^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.=,-]*)?$/
 let cliDirs: { user?: string; data?: string; at: number } | null = null
 let cliDirsPending: Promise<void> | null = null
 
-function cliGet(bin: string, key: string): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    let out = ''
-    let done = false
-    const finish = (v: string | undefined): void => {
-      if (done) return
-      done = true
-      resolve(v)
-    }
-    try {
-      const c = spawn(bin, ['config', 'get', key], { windowsHide: true, shell: false })
-      const timer = setTimeout(() => {
-        c.kill()
-        finish(undefined)
-      }, 8000)
-      c.stdout.setEncoding('utf8').on('data', (d: string) => (out += d))
-      c.on('error', () => finish(undefined))
-      c.on('close', (code) => {
-        clearTimeout(timer)
-        const v = out.trim().split(/\r?\n/)[0]?.trim()
-        finish(code === 0 && v ? v : undefined)
-      })
-    } catch {
-      finish(undefined)
-    }
-  })
-}
-
 /** Запускается в фоне при первом запросе; результат учитывается в следующих. */
 function refreshCliDirs(): void {
   if (cliDirsPending) return
@@ -66,7 +38,7 @@ function refreshCliDirs(): void {
     return
   }
   cliDirsPending = (async () => {
-    const [user, data] = await Promise.all([cliGet(cli.path, 'directories.user'), cliGet(cli.path, 'directories.data')])
+    const { user, data } = await arduinoDirectories(cli.path)
     cliDirs = { user, data, at: Date.now() }
   })().finally(() => {
     cliDirsPending = null
@@ -107,36 +79,37 @@ export function registerLibsIpc(): void {
       let plan = await planProjectDependencies(p.root, p.fqbn, p.user, p.data)
       if (signal.aborted || root !== needRoot()) return null
       if (plan.profile) return 0
-      const wanted = [...plan.install]
+      if (refresh || plan.needsIndex) {
+        const code = await runCli(['lib', 'update-index', '--no-color'])
+        if (code !== 0 || refresh || signal.aborted || root !== needRoot()) { resetLibCaches(); return code }
+        plan = await planProjectDependencies(p.root, p.fqbn, p.user, p.data)
+        if (signal.aborted || root !== needRoot()) return null
+      }
       if (choice !== null) {
         if (!plan.choose.some((row) => row.libraries.some((dep) => dependencyArgument(dep) === choice))) {
           log('stderr', 'Предложение устарело. Перепроверьте зависимости проекта.\n')
           return 1
         }
         const [name, version] = choice.split('@')
-        wanted.push({ name, version })
+        plan = await planProjectDependencies(p.root, p.fqbn, p.user, p.data, { name, version })
+        if (signal.aborted || root !== needRoot()) return null
       }
-      // Встроенные библиотеки ставятся из установщика без сети; остальное — из реестра Arduino.
-      const remote: string[] = []
-      for (const dep of wanted) {
-        const zip = refresh ? null : await bundledArchive(dep.name, dep.version)
-        if (!zip) { remote.push(dependencyArgument(dep)); continue }
+      if (plan.needsIndex || plan.conflicts.length) {
+        log('stderr', plan.needsIndex ? 'Не найден индекс библиотек Arduino.\n' : plan.conflicts.join('\n') + '\n')
+        return 1
+      }
+      const rest: string[] = []
+      for (const dep of plan.install) {
+        const zip = await bundledArchive(dep.name, dep.version)
+        if (!zip) { rest.push(dependencyArgument(dep)); continue }
         if (signal.aborted || root !== needRoot()) return null
         const code = await runCli(['lib', 'install', '--zip-path', zip, '--no-color'], { ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL: 'true' })
         if (code !== 0) { resetLibCaches(); return code ?? 1 }
       }
-      let rest = remote
-      // Индекс обновляем только когда его нет или пользователь попросил: иначе установка из уже скачанного индекса не требует сети на этом шаге.
-      if (refresh || plan.needsIndex) {
-        const code = await runCli(['lib', 'update-index', '--no-color'])
-        if (code !== 0 || refresh || signal.aborted || root !== needRoot()) { resetLibCaches(); return code }
-        plan = await planProjectDependencies(p.root, p.fqbn, p.user, p.data)
-        if (signal.aborted || root !== needRoot()) return null
-        if (plan.needsIndex) { log('stderr', 'Не найден индекс библиотек Arduino.\n'); return 1 }
-        rest = [...new Set([...plan.install.map(dependencyArgument), ...remote])]
-      }
+
+      if (signal.aborted || root !== needRoot()) return null
       if (rest.length) {
-        const code = await runCli(['lib', 'install', '--no-overwrite', '--no-color', ...rest])
+        const code = await runCli(['lib', 'install', '--no-deps', '--no-overwrite', '--no-color', ...rest])
         resetLibCaches()
         return code
       }

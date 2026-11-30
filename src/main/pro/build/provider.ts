@@ -1,21 +1,24 @@
+import { checkedPath } from '../../files/safe-file'
 // BuildProvider Pro-режима: сборка проекта arm-none-eabi-gcc встроенным планировщиком на Node (без make):
 // компиляция .c/.cpp/.s → .o с зависимостями .d, инкрементальность, параллельность по числу ядер, компоновка, objcopy (.bin/.hex), размер и разбор карты.
-import { availableParallelism } from 'os'
-import { lstatSync, realpathSync } from 'fs'
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'fs/promises'
-import { join, relative } from 'path'
+import { availableParallelism, tmpdir } from 'os'
+import { lstatSync, renameSync } from 'fs'
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'fs/promises'
+import { basename, dirname, join, relative } from 'path'
 import type { BuildPlan, BuildProvider, BuildResult, Diagnostic, MapReport, ProjectContext, RunOptions, SizeReport } from '../interfaces'
-import { chipRecordForProject } from '../support/support'
-import { STARTUP_PLACEHOLDER } from '../project/scaffold'
+import { chipRecordForProject, supportStatus } from '../support/support'
+import { isStartupStub, STARTUP_PLACEHOLDER } from '../project/scaffold'
 import type { ProProject } from '../project/types'
 import { parseDiagnostics, relativeTo } from './diagnostics'
 import { envWithBin, execStream } from './exec'
-import { langOf } from './flags'
+import { langOf, splitExtra } from './flags'
 import { needsCompile, needsLink, runPool } from './incremental'
 import type { FsLike } from './incremental'
-import { linkRegions } from './linkerGen'
+import { EXTRA_RAM_INIT, linkRegions } from './linkerGen'
 import { parseMap, parseMemoryUsage, parseSizeOutput, regionUsage, toMapReport } from './mapParse'
 import type { RegionUsage } from './mapParse'
+import { proDataDir } from '../paths'
+import { atomicOutput, checkedBuildDir, checkedOutputDir, outputKey, ownBuildDir, readBuildRecord, recordPath, sha256 } from './outputs'
 import { TOOL, makePlan, outDirOf } from './plan'
 import type { BuildState, FullPlan } from './plan'
 import type { ToolchainInfo } from './toolchain'
@@ -33,27 +36,6 @@ const kb = (n: number): string => (n >= 1024 ? (n / 1024).toFixed(1).replace('.'
 const secs = (ms: number): string => (ms / 1000).toFixed(1).replace('.', ',') + ' с'
 
 const withUsed = (x: RegionUsage, used: number): RegionUsage => ({ ...x, used, pct: x.length ? Math.round((used / x.length) * 1000) / 10 : 0, overflow: used > x.length })
-
-/** Папка сборки должна быть обычной папкой внутри реального корня проекта. */
-function checkedBuildDir({ root, configuration }: ProjectContext): string {
-  if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(configuration)) throw new BuildBlocked('config', 'Неверное имя конфигурации.')
-  const build = join(realpathSync(root), 'build')
-  const dir = join(build, configuration)
-  for (const path of [build, dir]) {
-    const info = lstatSync(path, { throwIfNoEntry: false })
-    if (info && (!info.isDirectory() || relative(path, realpathSync(path)) !== '')) {
-      throw new BuildBlocked('config', 'Папка сборки перенаправлена. Используйте обычную папку build внутри проекта.')
-    }
-  }
-  return dir
-}
-
-function elfStamp(file: string): string | null {
-  const s = lstatSync(file, { throwIfNoEntry: false })
-  return s?.isFile() && s.size > 0 ? [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(':') : null
-}
-
-const dirKey = (path: string): string => process.platform === 'win32' ? path.toLowerCase() : path
 
 function buildIdentity({ project: p, configuration }: ProjectContext): string {
   // Выбор программатора и настройки отладчика не меняют образ программы.
@@ -75,24 +57,37 @@ export class ArmGccBuildProvider implements BuildProvider {
   readonly implemented = true
   private readonly toolchain: () => Promise<ToolchainInfo | null>
   private readonly active = new Set<string>()
-  private readonly built = new Map<string, { configuration: string; manifest: string; stamp: string }>()
-  constructor(toolchain: () => Promise<ToolchainInfo | null>) { this.toolchain = toolchain }
+  private readonly dataDir: string
+  private readonly runTool: typeof execStream
+
+  constructor(toolchain: () => Promise<ToolchainInfo | null>, dataDir = proDataDir(), runTool = execStream) {
+    this.toolchain = toolchain
+    this.dataDir = dataDir
+    this.runTool = runTool
+  }
 
   // ---------- файлы ----------
 
   /** Исходники проекта: файлы и папки из sources (рекурсивно), только C/C++/ассемблер. */
   async walkSources(root: string, project: ProProject): Promise<string[]> {
     const out: string[] = []
+    const dirs = new Set<string>()
     const visit = async (rel: string): Promise<void> => {
-      const abs = join(root, ...rel.split('/'))
+      const abs = await checkedPath(root, join(root, ...rel.split('/')))
       const s = await stat(abs).catch(() => null)
       if (!s) return
       if (s.isDirectory()) {
+        if (dirs.has(abs)) return
+        dirs.add(abs)
         const names = (await readdir(abs)).sort()
         for (const n of names) { if (n.startsWith('.')) continue; await visit(rel + '/' + n) }
-      } else if (langOf(rel)) out.push(rel)
+      } else if (s.isFile() && langOf(rel)) out.push(rel)
     }
     for (const s of project.sources) await visit(s.replace(/\/+$/, ''))
+    if (project.target.memory.extra?.length && !out.includes(EXTRA_RAM_INIT)) {
+      const script = await readFile(await checkedPath(root, join(root, project.linkerScript)), 'utf8').catch(() => '')
+      if (script.startsWith('/* Скрипт компоновки для ') && script.includes('ASSERT(DEFINED(avride_ram_init_entry)')) await visit(EXTRA_RAM_INIT)
+    }
     return out
   }
 
@@ -111,7 +106,7 @@ export class ArmGccBuildProvider implements BuildProvider {
   }
 
   private async writeState(root: string, outDir: string, st: BuildState): Promise<void> {
-    await writeFile(join(root, ...outDir.split('/'), '.avride-state.json'), JSON.stringify(st), 'utf8')
+    await atomicOutput(join(root, ...outDir.split('/'), '.avride-state.json'), JSON.stringify(st))
   }
 
   // ---------- проверка перед сборкой ----------
@@ -120,14 +115,18 @@ export class ArmGccBuildProvider implements BuildProvider {
   async preflight(ctx: ProjectContext): Promise<ToolchainInfo> {
     const { root, project } = ctx
     if (!project.configurations[ctx.configuration]) throw new BuildBlocked('config', `В проекте нет конфигурации «${ctx.configuration}».`)
+    try { splitExtra(project.configurations[ctx.configuration].extraFlags, ctx.configuration) } catch (e) {
+      throw new BuildBlocked('config', (e as Error).message)
+    }
     // Сначала то, что исправляется в самом проекте, потом компилятор и файлы CMSIS
-    const ex = async (rel: string): Promise<boolean> => !!(await stat(join(root, ...rel.split('/'))).catch(() => null))
+    const ex = async (rel: string): Promise<boolean> => !!(await stat(await checkedPath(root, join(root, ...rel.split('/')))).catch(() => null))
     if (!(await ex(project.linkerScript))) throw new BuildBlocked('no-linker', `Нет скрипта компоновки ${project.linkerScript}. Его можно создать по карте памяти чипа.`)
     const tc = await this.toolchain()
     if (!tc) throw new BuildBlocked('no-toolchain', 'Компилятор arm-none-eabi-gcc не найден. Установите его кнопкой в IDE или укажите папку в настройках.')
-    const st = join(root, ...project.startupFile.split('/'))
+    const st = await checkedPath(root, join(root, ...project.startupFile.split('/')))
     const stText = await readFile(st, 'utf8').catch(() => null)
-    if (stText === null || stText.includes(STARTUP_PLACEHOLDER)) {
+    const missingSupport = stText?.includes(STARTUP_PLACEHOLDER) && !(await supportStatus(root, project)).installed
+    if (stText === null || isStartupStub(stText) || missingSupport) {
       const known = chipRecordForProject(project)
       throw new BuildBlocked(known ? 'no-support' : 'no-startup', known
         ? `В проекте нет файлов поддержки чипа ${known.name} (startup и CMSIS). Их можно скачать из репозиториев ST.`
@@ -152,49 +151,86 @@ export class ArmGccBuildProvider implements BuildProvider {
 
   async build(ctx: ProjectContext, opts: RunOptions = {}): Promise<BuildResult> {
     const dir = checkedBuildDir(ctx)
-    const key = dirKey(dir)
+    const key = outputKey(dir)
     if (this.active.has(key)) throw new BuildBlocked('config', 'Дождитесь окончания операции с папкой сборки.')
-    const reuseElf = this.builtElf(ctx) !== null
-    this.built.delete(key)
     this.active.add(key)
     try {
-      const result = await this.runBuild(ctx, opts, reuseElf)
-      if (opts.signal?.aborted) return { ...result, ok: false, cancelled: true }
-      if (result.ok) {
-        const stamp = checkedBuildDir(ctx) === dir ? elfStamp(join(dir, ctx.project.name + '.elf')) : null
-        if (!stamp) throw new BuildBlocked('config', 'После сборки не найден файл программы. Повторите сборку.')
-        if (this.built.size >= 32) this.built.delete(this.built.keys().next().value!)
-        this.built.set(key, { configuration: ctx.configuration, manifest: buildIdentity(ctx), stamp })
+      const realCtx = { ...ctx, root: dirname(dirname(dir)) }
+      const tc = await this.preflight(realCtx)
+      const path = recordPath(this.dataDir, dir)
+      const record = (await ownBuildDir(path, checkedBuildDir(realCtx), ctx.configuration, true))!
+      const reuseElf = await this.verifiedElf(ctx, dir) !== null
+      const publishElf = async (tempElf: string, elf: string, tempMap: string, map: string): Promise<void> => {
+        const bytes = await readFile(tempElf)
+        if (!bytes.length) throw new BuildBlocked('config', 'После сборки не найден файл программы. Повторите сборку.')
+        if (opts.signal?.aborted) return
+        checkedOutputDir(realCtx.root, dirname(tempElf))
+        renameSync(tempMap, map)
+        renameSync(tempElf, elf)
+        await atomicOutput(path, JSON.stringify({ ...record, elf: { manifest: buildIdentity(ctx), size: bytes.length, hash: sha256(bytes) } }))
       }
-      return result
+      return await this.runBuild(realCtx, tc, dir, opts, reuseElf, publishElf)
     } finally {
       this.active.delete(key)
     }
   }
 
-  /** Возвращает только ELF успешной сборки в этом сеансе IDE. */
-  builtElf(ctx: ProjectContext): string | null {
+  private async verifiedElf(ctx: ProjectContext, dir: string): Promise<{ file: string; bytes: Buffer } | null> {
+    const record = readBuildRecord(recordPath(this.dataDir, dir), dir, ctx.configuration)?.elf
+    if (!record || record.manifest !== buildIdentity(ctx)) return null
+    const file = join(dir, ctx.project.name + '.elf')
+    const info = lstatSync(file, { throwIfNoEntry: false })
+    if (!info?.isFile() || info.size === 0 || info.size !== record.size) return null
+    const bytes = await readFile(file)
+    return sha256(bytes) === record.hash ? { file, bytes } : null
+  }
+
+  private async readyElf(ctx: ProjectContext): Promise<{ file: string; bytes: Buffer } | null> {
     try {
       const dir = checkedBuildDir(ctx)
-      const key = dirKey(dir)
-      const record = this.built.get(key)
-      if (this.active.has(key) || record?.configuration !== ctx.configuration || record.manifest !== buildIdentity(ctx)) return null
-      const file = join(dir, ctx.project.name + '.elf')
-      return elfStamp(file) === record.stamp ? file : null
+      const key = outputKey(dir)
+      if (this.active.has(key)) return null
+      const elf = await this.verifiedElf(ctx, dir)
+      return this.active.has(key) || checkedBuildDir(ctx) !== dir ? null : elf
     } catch { return null }
   }
 
-  private async runBuild(ctx: ProjectContext, opts: RunOptions, reuseElf: boolean): Promise<BuildResult> {
+  /** Возвращает ELF последней успешной сборки, даже после перезапуска IDE. */
+  async builtElf(ctx: ProjectContext): Promise<string | null> {
+    return (await this.readyElf(ctx))?.file ?? null
+  }
+
+  /** Прошивальщик получит именно те байты, для которых проверена контрольная сумма. */
+  async flashSnapshot(ctx: ProjectContext): Promise<{ file: string; snapshot: string; dispose: () => Promise<void> } | null> {
+    const elf = await this.readyElf(ctx)
+    if (!elf) return null
+    const temp = await mkdtemp(join(tmpdir(), 'avride-flash-'))
+    const dispose = (): Promise<void> => rm(temp, { recursive: true, force: true })
+    const snapshot = join(temp, basename(elf.file))
+    try { await writeFile(snapshot, elf.bytes, { flag: 'wx' }) } catch (e) {
+      await dispose().catch(() => undefined)
+      throw e
+    }
+    return { file: elf.file, snapshot, dispose }
+  }
+
+  private async runBuild(ctx: ProjectContext, tc: ToolchainInfo, dir: string, opts: RunOptions, reuseElf: boolean,
+    publishElf: (tempElf: string, elf: string, tempMap: string, map: string) => Promise<void>): Promise<BuildResult> {
     const t0 = Date.now()
     const log = (s: string): void => opts.onLog?.(s)
-    const tc = await this.preflight(ctx)
     const { root, project, configuration } = ctx
     const plan = await this.planFor(ctx, tc)
     const fs = this.fsFor(root)
     const rootF = fwd(root).replace(/\/+$/, '')
     const absToRel = (p: string): string | null => { const f = fwd(p); return f.toLowerCase().startsWith(rootF.toLowerCase() + '/') ? f.slice(rootF.length + 1) : null }
     const env = envWithBin(tc.bin)
-    await mkdir(join(root, ...plan.outDir.split('/'), 'obj'), { recursive: true })
+    checkedOutputDir(root, dir)
+    for (const j of plan.jobs) {
+      if (j.src.split('/').some((part) => !part || part === '.' || part === '..' || part.includes(':'))) {
+        throw new BuildBlocked('config', `Недопустимый путь исходника «${j.src}».`)
+      }
+      checkedOutputDir(dir, dirname(join(root, j.obj)))
+    }
     const state = await this.readState(root, plan.outDir)
     log(`=== Сборка: ${project.name} [${configuration}] · ${project.target.chip} · arm-none-eabi-gcc ${tc.version} ===`)
 
@@ -210,16 +246,19 @@ export class ArmGccBuildProvider implements BuildProvider {
     let compileText = ''
     let n = 0
     const pool = await runPool(todo, threads, async (j) => {
-      for (const t of ['.o', '.d']) await rm(join(root, ...(t === '.o' ? j.obj : j.dep).split('/')), { force: true })
-      await mkdir(join(root, ...j.obj.split('/').slice(0, -1)), { recursive: true })
+      checkedOutputDir(root, dir)
+      checkedOutputDir(dir, dirname(join(root, j.obj)), true)
+      for (const output of [j.obj, j.dep, j.obj.replace(/\.o$/, '.su')]) await rm(join(root, output), { force: true })
+      checkedOutputDir(root, dirname(join(root, j.obj)))
       const idx = ++n
       log(`[${idx}/${todo.length}] ${j.lang === 'asm' ? 'AS' : j.lang === 'cpp' ? 'CXX' : 'CC'} ${j.src}`)
-      const r = await execStream(j.tool, j.args, { cwd: root, env, signal: opts.signal, onLine: (l) => { compileText += l + '\n'; log(l) } })
+      const r = await this.runTool(j.tool, j.args, { cwd: root, env, signal: opts.signal, onLine: (l) => { compileText += l + '\n'; log(l) } })
       if (r.error) { log(`Не удалось запустить ${j.tool}: ${r.error}`); compileText += `error: не удалось запустить ${j.tool}\n` }
       if (r.code === 0 && !r.cancelled) { state.sigs[j.obj] = j.sig; return true }
       delete state.sigs[j.obj]
       return false
     }, opts.signal)
+    checkedOutputDir(root, dir)
     await this.writeState(root, plan.outDir, state).catch(() => undefined)
 
     const finish = (ok: boolean, extra: Partial<BuildResult> = {}): BuildResult => ({ ok, diagnostics: parseDiagnostics(compileText, root), durationMs: Date.now() - t0, ...extra })
@@ -235,19 +274,33 @@ export class ArmGccBuildProvider implements BuildProvider {
     const link = plan.link
     let ldAll = ''
     if (!reuseElf || await needsLink(plan, state, todo.length > 0, fs)) {
-      await rm(join(root, link.elf), { force: true })
-      await writeFile(join(root, ...link.rsp.split('/')), link.rspText, 'utf8')
+      checkedOutputDir(root, dir)
+      delete state.link
+      await this.writeState(root, plan.outDir, state)
+      await atomicOutput(join(root, link.rsp), link.rspText)
       log(`[линковка] LD ${link.elf}`)
       let ldText = ''
-      const r = await execStream(link.tool, link.args, { cwd: root, env, signal: opts.signal, onLine: (l) => { ldText += l + '\n'; log(l) } })
+      const temp = await mkdtemp(join(dir, '.link-'))
+      const tempElf = join(temp, basename(link.elf))
+      const tempMap = join(temp, basename(link.map))
+      const args = link.args.map((arg) => arg === link.elf ? fwd(relative(root, tempElf))
+        : arg === `-Wl,-Map=${link.map},--cref` ? `-Wl,-Map=${fwd(relative(root, tempMap))},--cref` : arg)
+      const r = await (async () => {
+        try {
+          const result = await this.runTool(link.tool, args, { cwd: root, env, signal: opts.signal, onLine: (l) => { ldText += l + '\n'; log(l) } })
+          if (result.code === 0 && !result.cancelled && !opts.signal?.aborted) {
+            await publishElf(tempElf, join(root, link.elf), tempMap, join(root, link.map))
+          }
+          return result
+        } finally { await rm(temp, { recursive: true, force: true }) }
+      })()
       if (opts.signal?.aborted) { log('--- Отменено ---'); return finish(false, { cancelled: true }) }
-      if (r.code !== 0) {
+      if (r.code !== 0 || r.cancelled) {
         compileText += ldText
-        delete state.link
-        await this.writeState(root, plan.outDir, state).catch(() => undefined)
         const ov = /region `(\w+)' overflowed by (\d+) bytes/.exec(ldText)
         log(ov ? `error: область памяти ${ov[1]} переполнена на ${ov[2]} байт` : 'error: компоновка не удалась')
         compileText += ov ? `error: область памяти ${ov[1]} переполнена на ${ov[2]} байт\n` : ''
+        if (reuseElf) log('Сохранён ELF последней успешной сборки.')
         return finish(false)
       }
       compileText += ldText
@@ -258,13 +311,15 @@ export class ArmGccBuildProvider implements BuildProvider {
     // .bin и .hex
     const arts: FullReport['artifacts'] = { elf: link.elf, map: link.map }
     for (const [fmt, out] of [['binary', link.bin], ['ihex', link.hex]] as const) {
-      const r = await execStream(join(tc.bin, TOOL.objcopy), ['-O', fmt, link.elf, out], { cwd: root, env, signal: opts.signal })
+      checkedOutputDir(root, dir)
+      await rm(join(root, out), { force: true })
+      const r = await this.runTool(join(tc.bin, TOOL.objcopy), ['-O', fmt, link.elf, out], { cwd: root, env, signal: opts.signal })
       if (r.code === 0) { if (fmt === 'binary') arts.bin = out; else arts.hex = out } else log(`Не удалось создать ${out}: ${r.stderr.trim()}`)
     }
 
     // размер и карта
     const totals = { flashTotal: project.target.memory.flash.size, ramTotal: project.target.memory.ram.size }
-    const sz = await execStream(join(tc.bin, TOOL.size), [link.elf], { cwd: root, env })
+    const sz = await this.runTool(join(tc.bin, TOOL.size), [link.elf], { cwd: root, env })
     const size = parseSizeOutput(sz.stdout, totals)
     const mapText = await readFile(join(root, ...link.map.split('/')), 'utf8').catch(() => '')
     const reported = parseMemoryUsage(ldAll)
@@ -276,19 +331,26 @@ export class ArmGccBuildProvider implements BuildProvider {
       log(`Flash: ${kb(size.flashUsed)} из ${kb(totals.flashTotal)} (${fp}%) · RAM: ${kb(size.ramUsed)} из ${kb(totals.ramTotal)} (${rp}%)`)
       state.last = { at: Date.now(), text: size.textBytes, data: size.dataBytes, bss: size.bssBytes, regions: regions.map((x) => ({ name: x.name, origin: x.origin, length: x.length, used: x.used })) }
     }
+    checkedOutputDir(root, dir)
     await this.writeState(root, plan.outDir, state).catch(() => undefined)
+    if (opts.signal?.aborted) return finish(false, { cancelled: true })
     log(`Готово: ${link.elf}${arts.bin ? ', ' + arts.bin : ''}${arts.hex ? ', ' + arts.hex : ''} (за ${secs(Date.now() - t0)})`)
     return finish(true, { artifacts: { elf: link.elf, bin: arts.bin, hex: arts.hex, map: link.map } })
   }
 
   async clean(ctx: ProjectContext, opts: RunOptions = {}): Promise<void> {
     const dir = checkedBuildDir(ctx)
-    const key = dirKey(dir)
+    const key = outputKey(dir)
     if (this.active.has(key)) throw new BuildBlocked('config', 'Дождитесь окончания сборки перед очисткой.')
     this.active.add(key)
-    this.built.delete(key)
     try {
+      const path = recordPath(this.dataDir, dir)
+      if (!await ownBuildDir(path, dir, ctx.configuration, false)) return
+      const root = dirname(dirname(dir))
+      checkedOutputDir(root, dir)
+      if (!readBuildRecord(path, dir, ctx.configuration)) throw new Error('Папка сборки изменилась. Очистка отменена.')
       await rm(dir, { recursive: true, force: true })
+      await rm(path, { force: true })
       opts.onLog?.(`Удалено: ${outDirOf(ctx.configuration)}`)
     } finally {
       this.active.delete(key)

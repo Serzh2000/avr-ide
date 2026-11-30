@@ -88,18 +88,19 @@ export function Mini({ title, hint, fid, children }: { title: string; hint?: str
   )
 }
 
-export function TextField({ value, onChange, placeholder, mono, multiline, rows }: {
+export function TextField({ value, onChange, placeholder, mono, multiline, rows, password }: {
   value: string | undefined
   onChange: (v: string) => void
   placeholder?: string
   mono?: boolean
   multiline?: boolean
   rows?: number
+  password?: boolean
 }): ReactNode {
   const cls = `wd-input${mono ? ' mono' : ''}`
   if (multiline)
     return <textarea className={cls} rows={rows ?? 3} value={value ?? ''} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} />
-  return <input className={cls} value={value ?? ''} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} />
+  return <input className={cls} type={password ? 'password' : 'text'} autoComplete={password ? 'new-password' : undefined} value={value ?? ''} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} />
 }
 
 /** Число со стрелками и единицей; пустое поле => undefined (если optional). */

@@ -8,7 +8,11 @@ export default {
   title: 'Мастер: плата → имя (ошибки) → создание, sketch.yaml, плата сверху',
   arduino: 'ard2',
   async run({ page, sketchbook }) {
-    await page.waitFor('window.__avrStores.useBuild.getState().cores !== null', { what: 'подготовлена среда ard2' })
+    await page.waitFor(
+      `(() => {
+        const { cores, boards } = window.__avrStores.useBuild.getState()
+        return cores?.some((c) => c.id === 'esp32:esp32' && c.installed) && boards.some((b) => b.fqbn === 'esp32:esp32:esp32')
+      })()`, { timeout: 45000, what: 'подготовлена среда ard2' })
     const previous = await page.eval(`(() => {
       const store = window.__avrStores.useBuild
       const { cores, boards } = store.getState()

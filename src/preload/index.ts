@@ -37,7 +37,7 @@ const api = {
   circuitpython: {
     open: () => inv<{ path: string; text: string } | null>('circuitpython:open'),
     save: (text: string, saveAs: boolean) => inv<{ path: string; text: string } | null>('circuitpython:save', text, saveAs),
-    deploy: (text: string) => inv<{ board: string; path: string } | null>('circuitpython:deploy', text),
+    deploy: (text: string) => inv<{ board: string; path: string; savedOpen: boolean } | null>('circuitpython:deploy', text),
     firmware: (board: PicoBoardId) => inv<boolean>('circuitpython:firmware', board),
     discard: () => inv<boolean>('circuitpython:discard')
   },
@@ -56,8 +56,8 @@ const api = {
     pickOpen: () => inv<ProjectInfo | null>('project:pick-open'),
     pickFile: () => inv<{ project: ProjectInfo; file: string } | null>('project:pick-file'),
     open: (path: string) => inv<ProjectInfo>('project:open', path),
-    close: () => inv<boolean>('project:close'),
-    tree: () => inv<TreeNode[]>('project:tree'),
+    close: () => inv<number>('project:close'),
+    tree: (revision: number) => inv<TreeNode[]>('project:tree', revision),
     recent: () => inv<RecentItem[]>('project:recent'),
     removeRecent: (path: string) => inv<boolean>('project:recent-remove', path),
     sketchbook: () => inv<string>('project:sketchbook'),
@@ -69,16 +69,16 @@ const api = {
     /** Мастер: создаёт Имя/Имя.ino и sketch.yaml с default_fqbn, открывает проект. */
     create: (name: string, parent: string | undefined, fqbn: string | null) => inv<ProjectInfo>('project:create', name, parent, fqbn),
     /** Записывает default_fqbn в sketch.yaml открытого проекта. */
-    setBoard: (fqbn: string) => inv<boolean>('project:set-board', fqbn)
+    setBoard: (fqbn: string, revision: number) => inv<{ fqbn: string | null; error?: string }>('project:set-board', fqbn, revision)
   },
 
   pins: {
     /** Конфигуратор выводов и тактирования: файл avride.pins.json, чип проекта, наличие HAL, текст main.c */
     read: () => inv<PinsState>('pins:read'),
     defaultConfig: (pkg?: string) => inv<PinsConfig>('pins:default', pkg),
-    save: (cfg: PinsConfig) => inv<{ path: string }>('pins:save', cfg),
-    plan: (cfg: PinsConfig) => inv<PinsPlanDto>('pins:plan', cfg),
-    generate: (cfg: PinsConfig) => inv<{ written: string[]; unchanged: string[]; notes: GenNote[] }>('pins:generate', cfg)
+    save: (cfg: PinsConfig, hash: string | null, revision: number) => inv<{ path: string; fileHash: string }>('pins:save', cfg, hash, revision),
+    plan: (hash: string, revision: number) => inv<PinsPlanDto>('pins:plan', hash, revision),
+    generate: (hash: string, confirmation: string) => inv<{ written: string[]; unchanged: string[]; notes: GenNote[] }>('pins:generate', hash, confirmation)
   },
 
   pro: {
@@ -112,7 +112,7 @@ const api = {
     report: (configuration: string) => inv<BuildReportDto>('pro:report', configuration),
     generateLinker: (force: boolean) => inv<{ path: string; replaced: boolean }>('pro:generate-linker', force),
     exportBuild: (overwrite: boolean) => inv<{ files: string[] }>('pro:export-build', overwrite),
-    saveProject: (project: ProProject) => inv<{ warnings: number }>('pro:save-project', project),
+    saveProject: (patch: Partial<Pick<ProProject, 'configurations' | 'programmer'>>, manifestHash: string, revision: number) => inv<{ warnings: number }>('pro:save-project', patch, manifestHash, revision),
     onProgress: (cb: (e: ProProgressEvent) => void) => on<ProProgressEvent>('pro:progress', cb),
     /** Подключённые ST-Link (список USB-устройств, без обращения к ним) */
     probes: () => inv<Probe[]>('pro:probes'),
@@ -128,7 +128,7 @@ const api = {
     flash: (req: FlashRequest) => inv<FlashOutcome>('pro:flash', req),
     cancel: () => inv<boolean>('pro:cancel'),
     /** Стирание всей памяти: confirm должен быть true (подтверждение пользователя) */
-    erase: (req: FlashRequest, confirm: boolean) => inv<FlashOutcome>('pro:erase', req, confirm),
+    erase: (req: FlashRequest, confirm: boolean, revision: number, chip: string) => inv<FlashOutcome>('pro:erase', req, confirm, revision, chip),
     onLog: (cb: (line: string) => void) => on<string>('pro:log', cb),
     onFlashPhase: (cb: (p: { phase: string; label: string; fraction: number }) => void) => on<{ phase: string; label: string; fraction: number }>('pro:flash-phase', cb),
     /** Приём SWO/ITM: запуск и остановка отдельного OpenOCD; данные — onSwoData, состояние — onSwoState */
@@ -138,27 +138,27 @@ const api = {
     swoSave: (text: string) => inv<{ path: string | null }>('pro:swo-save', text),
     onSwoData: (cb: (c: SwoChunk) => void) => on<SwoChunk>('pro:swo-data', cb),
     onSwoState: (cb: (s: { running: boolean; reason?: string }) => void) => on<{ running: boolean; reason?: string }>('pro:swo-state', cb),
-    debugStart: (req: FlashRequest & { stopAtMain?: boolean }) => inv<{ ok: true; elf: string; id: string } | { ok: false; error: FlashError }>('pro:debug-start', req),
+    debugStart: (req: FlashRequest & { stopAtMain?: boolean }) => inv<{ ok: true; elf: string; id: string; state: DebugState } | { ok: false; error: FlashError }>('pro:debug-start', req),
     debugStop: () => inv<boolean>('pro:debug-stop'),
-    onDebugEvent: (cb: (e: DebugEvent) => void) => on<DebugEvent>('pro:debug-event', cb),
+    onDebugEvent: (cb: (e: DebugEvent & { id: string }) => void) => on<DebugEvent & { id: string }>('pro:debug-event', cb),
     debug: {
       run: (cmd: 'resume' | 'pause' | 'stepOver' | 'stepInto' | 'stepOut') => inv<null>('pro:debug-cmd', cmd, {}),
       state: () => inv<DebugState>('pro:debug-cmd', 'state', {}),
       setBreakpoint: (file: string, line: number, condition?: string) => inv<Breakpoint>('pro:debug-cmd', 'setBreakpoint', { file, line, condition }),
       setFunctionBreakpoint: (name: string, condition?: string) => inv<Breakpoint>('pro:debug-cmd', 'setFunctionBreakpoint', { name, condition }),
-      removeBreakpoint: (id: number) => inv<null>('pro:debug-cmd', 'removeBreakpoint', { id }),
+      removeBreakpoint: (breakpointId: number, sessionId: string) => inv<null>('pro:debug-cmd', 'removeBreakpoint', { breakpointId, sessionId }),
       listBreakpoints: () => inv<Breakpoint[]>('pro:debug-cmd', 'listBreakpoints', {}),
       stack: () => inv<StackFrame[]>('pro:debug-cmd', 'stack', {}),
       selectFrame: (index: number) => inv<null>('pro:debug-cmd', 'selectFrame', { index }),
       locals: () => inv<DebugVar[]>('pro:debug-cmd', 'locals', {}),
-      evaluate: (expr: string) => inv<string>('pro:debug-cmd', 'evaluate', { expr }),
+      evaluate: (expr: string, id: string) => inv<string>('pro:debug-cmd', 'evaluate', { expr, id }),
       registers: () => inv<Record<string, number>>('pro:debug-cmd', 'registers', {}),
-      readMemory: (address: number, length: number) => inv<number[]>('pro:debug-cmd', 'readMemory', { address, length }),
+      readMemory: (address: number, length: number, id?: string) => inv<number[]>('pro:debug-cmd', 'readMemory', { address, length, id }),
       /** Запись в память/регистр устройства: confirm=true только после подтверждения пользователя */
-      writeMemory: (address: number, bytes: number[], confirm: boolean) => inv<null>('pro:debug-cmd', 'writeMemory', { address, bytes, confirm }),
+      writeMemory: (address: number, bytes: number[], confirm: boolean, id?: string) => inv<null>('pro:debug-cmd', 'writeMemory', { address, bytes, confirm, id }),
       disassemble: (address: number | null, count: number) => inv<DisasmLine[]>('pro:debug-cmd', 'disassemble', { address, count }),
       /** Запись программы во Flash (gdb load): confirm=true только после подтверждения пользователя */
-      loadProgram: (confirm: boolean) => inv<null>('pro:debug-cmd', 'loadProgram', { confirm })
+      loadProgram: (confirm: boolean, id?: string) => inv<null>('pro:debug-cmd', 'loadProgram', { confirm, id })
     },
     targetInfo: (config: string) => inv<{ openocdTarget: string | null; chip: string; elf: string | null; programmer: 'stlink' | 'jlink' | 'cmsis-dap'; sysclkHz: number | null }>('pro:target-info', config),
     svdInfo: (config: string) => inv<SvdInfo | null>('pro:svd-info', config),
@@ -237,12 +237,12 @@ const api = {
 
   search: {
     run: (query: string, options: SearchOptions) => inv<SearchResponse>('search:run', query, options),
-    replace: (query: string, options: SearchOptions, replacement: string, paths: string[]) => inv<ReplaceResponse>('search:replace', query, options, replacement, paths)
+    replace: (query: string, options: SearchOptions, replacement: string, paths: string[], preview: string) => inv<ReplaceResponse>('search:replace', query, options, replacement, paths, preview)
   },
 
   fs: {
     read: (path: string) => inv<{ content: string; mtime: number }>('fs:read', path),
-    write: (path: string, content: string) => inv<{ mtime: number }>('fs:write', path, content),
+    write: (path: string, content: string, previous: string | null, revision?: number) => inv<{ mtime: number }>('fs:write', path, content, previous, revision),
     mtimes: (paths: string[]) => inv<Record<string, number | null>>('fs:mtimes', paths),
     create: (path: string, kind: 'file' | 'dir') => inv<string>('fs:create', path, kind),
     rename: (path: string, newName: string) => inv<string>('fs:rename', path, newName),
@@ -266,14 +266,17 @@ const api = {
     upgradeCore: (id: string): Op => ipcRenderer.invoke('cli:core-upgrade', id),
     uninstallCore: (id: string): Op => ipcRenderer.invoke('cli:core-uninstall', id),
     installLib: (name: string): Op => ipcRenderer.invoke('cli:lib-install', name),
-    upgradeLib: (name: string): Op => ipcRenderer.invoke('cli:lib-upgrade', name),
-    uninstallLib: (name: string): Op => ipcRenderer.invoke('cli:lib-uninstall', name),
+    upgradeLib: (name: string, path: string | undefined): Op => ipcRenderer.invoke('cli:lib-upgrade', name, path),
+    uninstallLib: (name: string, path: string | undefined): Op => ipcRenderer.invoke('cli:lib-uninstall', name, path),
     updateIndex: (): Op => ipcRenderer.invoke('cli:update-index'),
     addEspUrls: (): Op => ipcRenderer.invoke('cli:add-esp-urls'),
     pickPath: (): Promise<CliResult<string | null>> => ipcRenderer.invoke('cli:pick-path'),
     resetPath: (): Promise<boolean> => ipcRenderer.invoke('cli:reset-path'),
     compile: (path: string, fqbn: string): Op => ipcRenderer.invoke('cli:compile', path, fqbn),
-    upload: (path: string, fqbn: string, port: string | null): Op => ipcRenderer.invoke('cli:upload', path, fqbn, port),
+    uploadConfig: (path: string, fqbn: string) => inv<string>('cli:upload-config', path, fqbn),
+    profilePortPolicy: (path: string, fqbn: string) => inv<{ opId: number; policy: 'required' | 'none' } | null>('cli:profile-port-policy', path, fqbn),
+    releaseProfileUpload: (opId: number): Promise<void> => ipcRenderer.invoke('cli:release-profile-upload', opId),
+    upload: (path: string, fqbn: string, port: string | null, confirmedYaml?: string, preparationId?: number): Op => ipcRenderer.invoke('cli:upload', path, fqbn, port, confirmedYaml, preparationId),
     cancel: (): Promise<boolean> => ipcRenderer.invoke('cli:cancel'),
     onLog: (cb: (e: LogEvent) => void) => on<LogEvent>('cli:log', cb),
     onDone: (cb: (e: DoneEvent) => void) => on<DoneEvent>('cli:done', cb)

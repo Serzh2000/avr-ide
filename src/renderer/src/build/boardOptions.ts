@@ -16,7 +16,7 @@ interface OptionsStore {
   load: (fqbn: string, force?: boolean) => Promise<void>
 }
 
-const inflight = new Set<string>()
+const inflight = new Map<string, symbol>()
 
 export const useBoardOptions = create<OptionsStore>((set, get) => ({
   byBoard: {},
@@ -24,13 +24,30 @@ export const useBoardOptions = create<OptionsStore>((set, get) => ({
     const base = baseFqbn(fqbn)
     const cur = get().byBoard[base]
     if (inflight.has(base) || (!force && cur && cur.state !== 'error')) return
-    inflight.add(base)
+    const request = Symbol(base)
+    inflight.set(base, request)
     set((s) => ({ byBoard: { ...s.byBoard, [base]: { state: 'loading' } } }))
     const r = await window.api.cli.boardDetails(base)
+    if (inflight.get(base) !== request) return
     inflight.delete(base)
     set((s) => ({ byBoard: { ...s.byBoard, [base]: r.ok ? { state: 'ok', data: r.data } : { state: 'error', error: r.error } } }))
   }
 }))
+
+useBuild.subscribe((next, previous) => {
+  const cliChanged = next.status?.path !== previous.status?.path || next.status?.version !== previous.status?.version
+  const version = (cores: typeof next.cores, board: string): string | undefined =>
+    cores?.find((core) => core.id === board.split(':').slice(0, 2).join(':'))?.installed
+  const boards = { ...useBoardOptions.getState().byBoard }
+  let changed = false
+  for (const key of Object.keys(boards)) {
+    if (!cliChanged && version(next.cores, key) === version(previous.cores, key)) continue
+    inflight.delete(key)
+    delete boards[key]
+    changed = true
+  }
+  if (changed) useBoardOptions.setState({ byBoard: boards })
+})
 
 /** Значения по умолчанию (отмечены selected при запросе без параметров): id → value. */
 export function defaultsOf(d: BoardDetails | undefined): Record<string, string> {
@@ -69,11 +86,11 @@ export function useBoardDetails(fqbn: string, enabled = true): DetailsState | un
   const found = useBuild((s) => s.status?.found)
   const core = base.split(':').slice(0, 2).join(':')
   const installed = !!cores?.some((c) => c.id === core && c.installed)
-  const coreSig = cores === null ? 'n' : installed ? 'y' : 'x'
+  const missingDetails = st === undefined
   useEffect(() => {
     if (!enabled || !found || !fqbn || !installed) return
     void useBoardOptions.getState().load(base)
-  }, [enabled, found, fqbn, base, installed, coreSig])
+  }, [enabled, found, fqbn, base, installed, missingDetails])
   // После установки или обновления ядра список параметров мог измениться
   useEffect(() => {
     if (installed && useBoardOptions.getState().byBoard[base]?.state === 'error') void useBoardOptions.getState().load(base, true)

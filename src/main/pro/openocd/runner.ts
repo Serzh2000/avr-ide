@@ -28,23 +28,28 @@ export function lineReader(onLine: (l: string) => void): { push(chunk: Buffer | 
 
 export function runTool(toolPath: string, args: string[], opts: { onLine?: (l: string) => void; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<RunResult> {
   return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) { resolve({ code: null, log: '', cancelled: true, timedOut: false }); return }
     let log = ''
     let cancelled = false
     let timedOut = false
     const child = spawnTool(toolPath, args)
-    const rd = lineReader((l) => { log += l + '\n'; opts.onLine?.(l) })
-    child.stdout.on('data', (d) => rd.push(d))
-    child.stderr.on('data', (d) => rd.push(d))
+    child.stdin.on('error', () => undefined)
+    child.stdin.end()
+    const onLine = (l: string): void => { log += l + '\n'; opts.onLine?.(l) }
+    const stdout = lineReader(onLine)
+    const stderr = lineReader(onLine)
+    child.stdout.setEncoding('utf8').on('data', (d) => stdout.push(d))
+    child.stderr.setEncoding('utf8').on('data', (d) => stderr.push(d))
     const kill = (): void => { try { child.kill() } catch { /* уже завершён */ } }
     const onAbort = (): void => { cancelled = true; kill() }
-    if (opts.signal?.aborted) onAbort()
     opts.signal?.addEventListener('abort', onAbort, { once: true })
     const timer = opts.timeoutMs ? setTimeout(() => { timedOut = true; kill() }, opts.timeoutMs) : undefined
     child.on('error', (e) => { clearTimeout(timer); reject(e) })
     child.on('close', (code) => {
       clearTimeout(timer)
       opts.signal?.removeEventListener('abort', onAbort)
-      rd.flush()
+      stdout.flush()
+      stderr.flush()
       resolve({ code, log, cancelled, timedOut })
     })
   })

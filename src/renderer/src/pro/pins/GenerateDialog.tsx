@@ -11,7 +11,7 @@ import { Icon } from '../../shell/icons'
 import { useProject } from '../../shell/project'
 import { useUi } from '../../shell/ui'
 import { findNode } from '../ProProjectPanel'
-import { usePins } from './pinsStore'
+import { savedPinsForGeneration, usePins } from './pinsStore'
 
 const STATUS: Record<string, { text: string; tone?: 'ok' | 'warn' | 'accent' }> = { new: { text: 'новый', tone: 'ok' }, changed: { text: 'обновится', tone: 'accent' }, same: { text: 'без изменений' } }
 
@@ -20,6 +20,7 @@ export default function GenerateDialog({ onClose }: { onClose: () => void }): Re
   const pinsState = usePins((s) => s.state)!
   const tree = useProject((s) => s.tree)
   const docs = useProject((s) => s.docs)
+  const [source, setSource] = useState<{ hash: string; revision: number } | null>(null)
   const [plan, setPlan] = useState<PinsPlanDto | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -29,10 +30,11 @@ export default function GenerateDialog({ onClose }: { onClose: () => void }): Re
   useEffect(() => {
     let live = true
     void (async () => {
-      await usePins.getState().flush()
-      const r = await window.api.pins.plan(cfg)
+      const saved = await savedPinsForGeneration()
+      if (!saved) { if (live) setErr('Сначала сохраните настройки пинов.'); return }
+      const r = await window.api.pins.plan(saved.hash, saved.revision)
       if (!live) return
-      if (r.ok) setPlan(r.data); else setErr(r.error)
+      if (r.ok) { setSource(saved); setPlan(r.data) } else setErr(r.error)
     })()
     return () => { live = false }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
@@ -50,19 +52,34 @@ export default function GenerateDialog({ onClose }: { onClose: () => void }): Re
   }, [onClose, busy])
 
   const apply = async (): Promise<void> => {
-    if (!plan?.ok) return
+    if (!plan?.ok || !source || busy) return
+    const root = useProject.getState().root
     setBusy(true)
-    const r = await window.api.pins.generate(cfg)
-    if (!r.ok) { setBusy(false); setResult({ ok: false, text: r.error, files: [] }); return }
+    const r = await window.api.pins.generate(source.hash, plan.confirmation)
+    if (!r.ok) {
+      if (useProject.getState().root === root) {
+        const next = await window.api.pins.plan(source.hash, source.revision)
+        if (next.ok) setPlan(next.data)
+        else setPlan(null)
+      }
+      setBusy(false)
+      setResult({ ok: false, text: r.error, files: [] })
+      return
+    }
+    if (useProject.getState().root !== root) { setBusy(false); return }
     const written = [...r.data.written]
     let mainNote = ''
     if (withMain && mainPlan?.changed && mainNode) {
       // вкладку не переключаем: файл открыт в редакторе — меняем его текст там, иначе пишем на диск
       const p = useProject.getState()
-      if (p.docs[mainNode.path]) { p.setContent(mainNode.path, mainPlan.code); await p.saveFile(mainNode.path) }
-      else await window.api.fs.write(mainNode.path, mainPlan.code)
-      written.push(pinsState.main!.path)
-      mainNote = ' В main.c добавлены #include "board.h" и вызов board_init().'
+      const doc = p.docs[mainNode.path]
+      let saved = false
+      if (doc?.content === mainText) { p.setContent(mainNode.path, mainPlan.code); saved = await p.saveFile(mainNode.path) }
+      else if (!doc && mainText !== null) saved = (await window.api.fs.write(mainNode.path, mainPlan.code, mainText)).ok
+      if (saved) {
+        written.push(pinsState.main!.path)
+        mainNote = ' В main.c добавлены #include "board.h" и вызов board_init().'
+      } else mainNote = ' Не удалось сохранить вставку в main.c. Проверьте правки файла.'
     }
     await useProject.getState().refreshTree()
     await useProject.getState().syncFromDisk()

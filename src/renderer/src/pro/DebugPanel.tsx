@@ -1,14 +1,15 @@
+import { hasReadSideEffect } from '../../../main/pro/debug/svd'
 // Нижняя панель «Отладка» Pro-режима: управление выполнением, переменные и watch, регистры CPU, стек, точки останова, память, дизассемблер, периферия (SVD).
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Icon } from '../shell/icons'
 import { Button, EmptyState, Tabs } from '../shell/kit'
-import { fieldValue, withField } from '../../../main/pro/debug/svd'
+import { decodeRegister, encodeRegister, fieldValue, registerBytes, fieldWriteValue } from '../../../main/pro/debug/svd'
 import type { SvdField, SvdRegister } from '../../../main/pro/debug/svd'
 import { promptDialog } from '../shell/dialogs'
 import { useProject } from '../shell/project'
 import { useProStore } from './proStore'
-import { openDebugSource, SIDE_EFFECT, useHw } from './hwStore'
+import { openDebugSource, useHw } from './hwStore'
 import './hw.css'
 
 type Sub = 'vars' | 'regs' | 'stack' | 'bps' | 'mem' | 'dis' | 'svd'
@@ -202,21 +203,46 @@ function SvdRegisterRow({ periph, base: pBase, reg }: { periph: string; base: nu
   const [open, setOpen] = useState(false)
   const addr = pBase + reg.offset
   const ro = !!reg.access && /^read-only$/i.test(reg.access)
-  const edit = async (f: SvdField | null, label: string): Promise<void> => {
-    const cur = val ?? 0
-    const v = await promptDialog({ title: `Записать в ${periph}.${reg.name}${f ? '.' + f.name : ''}`, label: `Новое значение ${label} (число, 0x… для hex)`, value: String(f ? fieldValue(cur, f) : cur), okLabel: 'Далее',
-      validate: (t) => (Number.isFinite(Number(t.trim())) && t.trim() !== '' && Number(t) >= 0 && Number(t) <= 0xffffffff ? null : 'Введите целое число') })
-    if (v === null) return
-    const next = f ? withField(cur, f, Number(v)) : Number(v) >>> 0
-    const bytes = [next & 255, (next >>> 8) & 255, (next >>> 16) & 255, (next >>> 24) & 255]
-    if (await writeMem(addr, bytes, `${periph}.${reg.name}${f ? '.' + f.name : ''} = ${v}`)) {
-      const r = await window.api.pro.debug.readMemory(addr, 4)
-      if (r.ok) useHw.setState((s) => ({ svdValues: { ...s.svdValues, [reg.name]: (r.data[0] | (r.data[1] << 8) | (r.data[2] << 16) | (r.data[3] << 24)) >>> 0 } }))
+  const count = registerBytes(reg.size)
+  const readable = !/^write-only$/i.test(reg.access ?? '')
+  const validField = (f: SvdField): boolean =>
+    Number.isInteger(f.bitOffset) && Number.isInteger(f.bitWidth) && f.bitOffset >= 0 && f.bitWidth > 0 && f.bitOffset + f.bitWidth <= reg.size
+  const registerSession = () => {
+    const { debug, svdPeriph } = useHw.getState()
+    const id = debug.id
+    if (!id || debug.status !== 'stopped' || !count || !svdPeriph?.registers.includes(reg)) return null
+    const current = (): boolean => {
+      const state = useHw.getState()
+      return state.debug.id === id && state.debug.status === 'stopped' && state.svdPeriph === svdPeriph
     }
+    return { id, current }
   }
-  const readOne = async (): Promise<void> => {
-    const r = await window.api.pro.debug.readMemory(addr, 4)
-    if (r.ok) useHw.setState((s) => ({ svdValues: { ...s.svdValues, [reg.name]: (r.data[0] | (r.data[1] << 8) | (r.data[2] << 16) | (r.data[3] << 24)) >>> 0 } }))
+  const readOne = async (session = registerSession()): Promise<void> => {
+    if (!session?.current() || !readable) return
+    const r = await window.api.pro.debug.readMemory(addr, count, session.id)
+    const value = r.ok ? decodeRegister(r.data, reg.size) : undefined
+    if (value !== undefined && session.current()) useHw.setState((s) => ({ svdValues: { ...s.svdValues, [reg.name]: value } }))
+  }
+  const edit = async (f: SvdField | null, label: string): Promise<void> => {
+    const session = registerSession()
+    if (!session || ro || (f && fieldWriteValue(reg, f, 0, val) === null)) return
+    const needsSnapshot = f && fieldWriteValue(reg, f, 0) === null
+    const current = (): boolean => session.current() && (!needsSnapshot || useHw.getState().svdValues[reg.name] === val)
+    const cur = val ?? 0
+    const max = 2 ** (f?.bitWidth ?? reg.size) - 1
+    const v = await promptDialog({ title: `Записать в ${periph}.${reg.name}${f ? '.' + f.name : ''}`, label: `Новое значение ${label} (число, 0x… для hex)`, value: String(f ? (f.modifiedWriteValues ?? reg.modifiedWriteValues) ? 0 : fieldValue(cur, f) : cur), okLabel: 'Далее',
+      validate: (t) => (t.trim() && Number.isInteger(Number(t)) && Number(t) >= 0 && Number(t) <= max ? null : `Введите целое число от 0 до ${max}.`) })
+    if (v === null || !current()) return
+    const write = f ? fieldWriteValue(reg, f, Number(v), val) : Number(v)
+    const bytes = write === null ? null : encodeRegister(write, reg.size)
+    if (!bytes || !await writeMem(addr, bytes, `${periph}.${reg.name}${f ? '.' + f.name : ''} = ${v}`, current) || !session.current()) return
+    if (hasReadSideEffect(reg)) {
+      useHw.setState((s) => {
+        const svdValues = { ...s.svdValues }
+        delete svdValues[reg.name]
+        return { svdValues }
+      })
+    } else await readOne(session)
   }
   return (
     <div className="svd-reg" data-testid="svd-reg" data-name={reg.name}>
@@ -224,16 +250,16 @@ function SvdRegisterRow({ periph, base: pBase, reg }: { periph: string; base: nu
         <button className="icon-btn" aria-label={open ? 'Свернуть' : 'Развернуть'} aria-expanded={open} onClick={() => setOpen(!open)}><Icon name={open ? 'chevD' : 'chevR'} size={13} /></button>
         <b>{reg.name}</b><span className="dim mono">{h8(addr)}</span>
         <span className="grow dim svd-desc">{reg.description}</span>
-        <span className="mono" data-testid="svd-value">{val !== undefined ? h8(val) : SIDE_EFFECT.test(reg.name) ? 'читается по клику' : '—'}</span>
-        {SIDE_EFFECT.test(reg.name) && st === 'stopped' && <button className="icon-btn" title="Прочитать (чтение этого регистра может изменить состояние периферии)" aria-label="Прочитать регистр" onClick={() => void readOne()}><Icon name="refresh" size={13} /></button>}
-        {!ro && st === 'stopped' && <button className="icon-btn" title="Записать значение (потребуется подтверждение)" aria-label="Записать значение" data-testid="svd-write" onClick={() => void edit(null, 'регистра')}><Icon name="edit" size={13} /></button>}
+        <span className="mono" data-testid="svd-value">{val !== undefined ? h8(val) : hasReadSideEffect(reg) ? 'читается по клику' : '—'}</span>
+        {!!count && readable && hasReadSideEffect(reg) && st === 'stopped' && <button className="icon-btn" title="Прочитать (чтение этого регистра может изменить состояние периферии)" aria-label="Прочитать регистр" onClick={() => void readOne()}><Icon name="refresh" size={13} /></button>}
+        {!!count && !ro && st === 'stopped' && <button className="icon-btn" title="Записать значение (потребуется подтверждение)" aria-label="Записать значение" data-testid="svd-write" onClick={() => void edit(null, 'регистра')}><Icon name="edit" size={13} /></button>}
       </div>
       {open && reg.fields.map((f) => (
         <div key={f.name} className="svd-field" data-testid="svd-field" data-name={f.name}>
           <span className="mono dim">[{f.bitWidth > 1 ? `${f.bitOffset + f.bitWidth - 1}:${f.bitOffset}` : f.bitOffset}]</span> <b>{f.name}</b>
           <span className="grow dim svd-desc">{f.description}</span>
           {val !== undefined && <span className="mono">{fieldValue(val, f)}{f.enums.find((e) => e.value === fieldValue(val, f)) ? ` · ${f.enums.find((e) => e.value === fieldValue(val, f))!.name}` : ''}</span>}
-          {!ro && !/^read-only$/i.test(f.access ?? '') && val !== undefined && st === 'stopped' && <button className="icon-btn" aria-label={`Записать поле ${f.name}`} title="Записать значение поля (потребуется подтверждение)" onClick={() => void edit(f, 'поля')}><Icon name="edit" size={12} /></button>}
+          {!!count && validField(f) && fieldWriteValue(reg, f, 0, val) !== null && st === 'stopped' && <button className="icon-btn" aria-label={`Записать поле ${f.name}`} title="Записать значение поля (потребуется подтверждение)" onClick={() => void edit(f, 'поля')}><Icon name="edit" size={12} /></button>}
         </div>
       ))}
     </div>

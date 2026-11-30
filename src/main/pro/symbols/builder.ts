@@ -111,8 +111,11 @@ export async function buildIndex(inp: BuildInput): Promise<BuildResult> {
   const incDirs = inp.includes.map((i) => join(root, i))
   const dirs = [...incDirs, ...(inp.extraIncludeDirs ?? []).map(norm)]
 
+  const allowedRoots = [root, ...(inp.extraIncludeDirs ?? []).map(norm)].map((d) => sameKey(d).replace(/\/$/, '') + '/')
+  const permitted = (p: string): boolean => allowedRoots.some((d) => sameKey(p).startsWith(d))
   const existsCache = new Map<string, boolean>()
   const exists = async (p: string): Promise<boolean> => {
+    if (!permitted(p)) return false
     const k = sameKey(p)
     const c = existsCache.get(k)
     if (c !== undefined) return c

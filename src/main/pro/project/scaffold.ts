@@ -1,7 +1,7 @@
 // Заготовки файлов нового Pro-проекта (чистые функции: возвращают «путь → содержимое», запись на диск делает main).
 import { defaultProject, linkerPathOf, startupPathOf } from './presets'
 import type { ProPreset } from './presets'
-import { generateLinkerScript } from '../build/linkerGen'
+import { EXTRA_RAM_INIT, EXTRA_RAM_SOURCE, generateLinkerScript } from '../build/linkerGen'
 import { serializeProject } from './serialize'
 import { coreHasItm, swoMainC } from '../../../shared/pro/swoCode'
 
@@ -73,7 +73,13 @@ ${init}
 
 /** Метка заготовки startup: пока она в файле, сборка просит скачать пакет поддержки чипа (CMSIS ST) и заменяет файл настоящим. */
 export const STARTUP_PLACEHOLDER = 'AVRIDE-PLACEHOLDER'
-const startupStub = (p: ProPreset): string => `/* ${STARTUP_PLACEHOLDER}: заготовка файла запуска (startup) для ${p.chip}.
+export function isStartupStub(text: string): boolean {
+  const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+  const signature = /^\/\* AVRIDE-PLACEHOLDER: заготовка файла запуска \(startup\) для (\w+)\.\n   Настоящий файл \(([\w.]+)\)/.exec(normalized)
+  return !!signature && normalized === startupStub({ chip: signature[1], startup: signature[2] })
+}
+
+const startupStub = (p: Pick<ProPreset, 'chip' | 'startup'>): string => `/* ${STARTUP_PLACEHOLDER}: заготовка файла запуска (startup) для ${p.chip}.
    Настоящий файл (${p.startup}) берётся из репозитория ST cmsis-device (Apache-2.0): нажмите «Собрать» и подтвердите
    скачивание пакета поддержки чипа — IDE проверит файлы по контрольным суммам и подставит их в проект. */
 `
@@ -84,6 +90,7 @@ export function scaffoldFiles(name: string, p: ProPreset, template: ProTemplate)
   return {
     'avride.project.json': serializeProject(project),
     'src/main.c': template === 'blink' ? blinkMain(p) : template === 'swo' ? swoMainC(p.header, p.chip, p.board) : emptyMain(p),
+    ...(project.target.memory.extra?.length ? { [EXTRA_RAM_INIT]: EXTRA_RAM_SOURCE } : {}),
     'include/README.txt': 'Заголовочные файлы проекта.\nЭта папка указана в includes файла avride.project.json.\n',
     [startupPathOf(p)]: startupStub(p),
     [linkerPathOf(p)]: generateLinkerScript(project.target.memory, { chip: p.chip }),

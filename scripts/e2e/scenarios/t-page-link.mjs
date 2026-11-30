@@ -47,7 +47,7 @@ export default {
     await page.waitExists('[data-testid=wd-insert-result].ok', { what: 'результат вставки' })
     const header = await waitFile(join(dir, 'web_generated.h'), 'wdBegin')
     assertIncludes(header, 'wdLoop', 'web_generated.h содержит wdLoop')
-    assertIncludes(header, 'wd_send("temperature", temperature)', 'страница показывает temperature')
+    assertIncludes(header, 'wd_send("temperature", ::temperature)', 'страница показывает temperature')
     assert(!/^float temperature =/m.test(header), 'temperature не объявлена заново в web_generated.h')
     const json = await waitFile(join(dir, 'web_design.json'), 'temperature')
     assertIncludes(json, '"external": true', 'web_design.json помечает переменную «из скетча»')

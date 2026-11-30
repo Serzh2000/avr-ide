@@ -13,7 +13,7 @@ export const ARTIFACTS = join(ROOT, 'scripts', 'e2e', 'artifacts')
 export const ARD2 = join(tmpdir(), 'ard2')
 
 function newestMtime(dir) {
-  let m = 0
+  let m = statSync(dir).mtimeMs
   for (const e of readdirSync(dir, { withFileTypes: true })) {
     const p = join(dir, e.name)
     m = Math.max(m, e.isDirectory() ? newestMtime(p) : statSync(p).mtimeMs)
@@ -24,8 +24,10 @@ function newestMtime(dir) {
 /** Собирает приложение, если исходники новее сборки. */
 export function ensureBuilt() {
   const out = join(ROOT, 'out', 'main', 'index.js')
-  const stale = !existsSync(out) || newestMtime(join(ROOT, 'src')) > statSync(out).mtimeMs
-    || statSync(join(ROOT, 'package.json')).mtimeMs > statSync(out).mtimeMs
+  const renderer = join(ROOT, 'out', 'renderer', 'index.html')
+  const changed = ['src', 'data'].map((dir) => newestMtime(join(ROOT, dir))).concat(
+    ['package.json', 'package-lock.json', 'electron.vite.config.ts', 'tsconfig.json'].map((file) => statSync(join(ROOT, file)).mtimeMs))
+  const stale = !existsSync(out) || !existsSync(renderer) || Math.max(...changed) > Math.min(statSync(out).mtimeMs, statSync(renderer).mtimeMs)
   if (!stale) return false
   console.log('Сборка приложения (npm run build)…')
   const r = spawnSync('npm run build', { cwd: ROOT, shell: true, stdio: 'inherit' })
@@ -103,7 +105,7 @@ async function launchOnce(opts = {}) {
   }
 
   const port = await freePort()
-  const env = { ...process.env, AVRIDE_E2E: '1', AVRIDE_SIM_MONITOR: '1', ARDUINO_DIRECTORIES_DATA: ard.data, ARDUINO_DIRECTORIES_USER: ard.user, ARDUINO_DIRECTORIES_DOWNLOADS: ard.dl, ...(opts.env ?? {}) }
+  const env = { ...process.env, AVRIDE_E2E: '1', AVRIDE_E2E_NODE: process.execPath, AVRIDE_SIM_MONITOR: '1', ARDUINO_DIRECTORIES_DATA: ard.data, ARDUINO_DIRECTORIES_USER: ard.user, ARDUINO_DIRECTORIES_DOWNLOADS: ard.dl, ...(opts.env ?? {}) }
   delete env.ELECTRON_RENDERER_URL
   delete env.ELECTRON_RUN_AS_NODE
   // AVRIDE_E2E_EXE — проверить установленную сборку («AVR IDE.exe» из установщика) теми же сценариями

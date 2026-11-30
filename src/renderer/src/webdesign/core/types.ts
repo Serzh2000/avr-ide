@@ -302,6 +302,7 @@ export interface WifiSettings {
   password: string
   apSsid: string
   apPassword: string
+  fallbackAp?: boolean
   hostname: string
 }
 
@@ -318,6 +319,7 @@ export interface DeviceSettings {
   /** Как отдавать страницу: send (форк ESP32Async) или send_P (старый me-no-dev). */
   serveApi: 'send' | 'send_P'
   serialLog: boolean
+  drive?: { open: string; close: string; pauseMs: number }
 }
 
 export interface SitePage {

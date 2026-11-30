@@ -18,8 +18,8 @@ const lastFinite = (rows: number[][], k: number): number => {
 
 export default function PlotterPanel(): ReactNode {
   const version = useMonitor((s) => s.plotVersion)
-  const pausedAt = useMonitor((s) => s.pausedAt)
-  const windowN = useMonitor((s) => s.windowN)
+  const paused = useMonitor((s) => s.paused)
+  const windowN = useMonitor((s) => s.paused?.count ?? s.windowN)
   const auto = useMonitor((s) => s.auto)
   const running = useMonitor((s) => s.running)
   const togglePause = useMonitor((s) => s.togglePause)
@@ -45,9 +45,10 @@ export default function PlotterPanel(): ReactNode {
 
   // plot — изменяемый буфер вне React: пересчёт по plotVersion
   /* eslint-disable react-hooks/exhaustive-deps */
-  const view = useMemo(() => plot.window(windowN, pausedAt ?? undefined), [version, windowN, pausedAt])
-  const names = plot.names
-  const visible = useMemo(() => plot.names.map((_, k) => !hidden.has(k)), [version, hidden])
+  const liveVersion = paused ? 0 : version
+  const view = useMemo(() => paused ?? plot.window(windowN), [liveVersion, windowN, paused])
+  const names = paused?.names ?? plot.names
+  const visible = useMemo(() => names.map((_, k) => !hidden.has(k)), [liveVersion, names, hidden])
   /* eslint-enable react-hooks/exhaustive-deps */
 
   const range = useMemo(() => {
@@ -143,12 +144,12 @@ export default function PlotterPanel(): ReactNode {
           <PortControls />
         </div>
         <div className="plot-action-group plot-chart-actions" role="group" aria-label="Управление графиком">
-          <button className={'btn small' + (pausedAt !== null ? ' primary' : '')} onClick={togglePause} disabled={!running && pausedAt === null}
-            title={pausedAt !== null ? 'Продолжить обновление графика' : 'Остановить график на месте (данные продолжают приходить)'}>
-            <Icon name={pausedAt !== null ? 'arrow' : 'stop'} size={12} fill={pausedAt === null} /> {pausedAt !== null ? 'Продолжить' : 'Пауза'}
+          <button className={'btn small' + (paused !== null ? ' primary' : '')} onClick={togglePause} disabled={!running && paused === null}
+            title={paused !== null ? 'Продолжить обновление графика' : 'Остановить график на месте (данные продолжают приходить)'}>
+            <Icon name={paused !== null ? 'arrow' : 'stop'} size={12} fill={paused === null} /> {paused !== null ? 'Продолжить' : 'Пауза'}
           </button>
           <label className="inline-field" title="Сколько последних точек показывать на графике">Точек
-            <Select className="small" value={windowN} onChange={(e) => setWindowN(Number(e.target.value))}>
+            <Select className="small" value={windowN} disabled={!!paused} onChange={(e) => setWindowN(Number(e.target.value))}>
               {WINDOWS.map((w) => <option key={w} value={w}>{w}</option>)}
             </Select>
           </label>

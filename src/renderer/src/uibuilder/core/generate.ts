@@ -71,6 +71,19 @@ function extractRegions(lines: string[]): { lines: string[]; regions: CodeRegion
 export const GEN_BEGIN = '// <<GEN BEGIN>>'
 export const GEN_END = '// <<GEN END>>'
 
+// ESPUI загружает custom.js после controls.js и до подключения к устройству.
+const TEXT_INPUT_SCRIPT = `(function () {
+  var add = addToHTML;
+  addToHTML = function (data) {
+    if (data.type !== UI_TEXT_INPUT) return add(data);
+    add(Object.assign({}, data, { value: '' }));
+    var input = document.getElementById('text' + data.id);
+    if (input) input.value = data.value == null ? '' : data.value;
+  };
+})();`
+
+const varRef = (v: UiVariable): string => '::' + v.name
+
 type PinBinding = Extract<Binding, { kind: 'pin' }>
 
 interface Plan {
@@ -83,6 +96,7 @@ interface Plan {
   channel?: number
   /** Нужен callback. */
   callback: boolean
+  queueString?: boolean
   /** Привязка «callback»: имя функции пользователя (вместо генерируемого cb_<id>). */
   userFn?: string
   /** Кэш последнего значения, отправленного в UI. */
@@ -135,6 +149,7 @@ function planElement(ctx: Ctx, el: UiElement, state: { channel: number }): Plan 
   if (b && b.kind === 'callback' && b.fn) plan.userFn = b.fn
   plan.callback = plan.fromUi || !!plan.userFn
   const cache = cacheFor(ctx, plan)
+  plan.queueString = ctx.platform === 'esp32' && plan.fromUi && (plan.variable?.type === 'String' || (el.type === 'number' && cache?.type === 'String'))
   if (cache) plan.cache = cache
   return plan
 }
@@ -144,7 +159,7 @@ function planElement(ctx: Ctx, el: UiElement, state: { channel: number }): Plan 
 /** Булево C++-выражение «логическое состояние» источника (для switcher). */
 function boolSource(ctx: Ctx, plan: Plan): string {
   if (plan.pin) return digitalRead(ctx, plan.pin)
-  return plan.variable ? plan.variable.name : 'false'
+  return plan.variable ? varRef(plan.variable) : 'false'
 }
 
 /** Целочисленное C++-выражение источника (slider/number/graph). */
@@ -155,9 +170,9 @@ function intSource(ctx: Ctx, plan: Plan): string {
   }
   const v = plan.variable
   if (!v) return '0'
-  if (v.type === 'float') return `(int)lroundf(${v.name})`
-  if (v.type === 'bool') return `(${v.name} ? 1 : 0)`
-  return v.name
+  if (v.type === 'float') return `(int)lroundf(${varRef(v)})`
+  if (v.type === 'bool') return `(${varRef(v)} ? 1 : 0)`
+  return varRef(v)
 }
 
 /** C++-выражение типа String для label/text/select/number(float). */
@@ -172,10 +187,10 @@ function stringSource(ctx: Ctx, plan: Plan): string {
         : `String(${digitalRead(ctx, plan.pin)} ? "ON" : "OFF")`
   } else if (plan.variable) {
     const v = plan.variable
-    if (v.type === 'String') core = v.name
-    else if (v.type === 'bool') core = `String(${v.name} ? "ON" : "OFF")`
-    else if (v.type === 'float') core = `String(${v.name}, ${dec})`
-    else core = `String(${v.name})`
+    if (v.type === 'String') core = varRef(v)
+    else if (v.type === 'bool') core = `String(${varRef(v)} ? "ON" : "OFF")`
+    else if (v.type === 'float') core = `String(${varRef(v)}, ${dec})`
+    else core = `String(${varRef(v)})`
   } else core = '""'
   if (el.type === 'label') {
     const pre = el.props.prefix ?? ''
@@ -205,6 +220,11 @@ function cacheFor(ctx: Ctx, plan: Plan): Plan['cache'] | undefined {
     case 'number':
       if (plan.variable?.type === 'float')
         return { decl: `String ${id};`, type: 'String', expr: stringSource(ctx, plan) }
+      if (plan.variable?.external && plan.variable.type === 'int') {
+        const expr = varRef(plan.variable)
+        const type = `decltype(+${expr})`
+        return { decl: `${type} ${id} = 0;`, type, expr }
+      }
       return { decl: `int ${id} = ${NEG_INF_INT};`, type: 'int', expr: intSource(ctx, plan) }
     default:
       return undefined // graph, button, separator — без кэша
@@ -217,7 +237,7 @@ function initialValue(ctx: Ctx, plan: Plan): string {
   const pr = el.props
   switch (el.type) {
     case 'label':
-      if (plan.toUi) return stringSource(ctx, plan)
+      if (plan.toUi) return 'ui_escapeLabel(' + stringSource(ctx, plan) + ')'
       return cppString((pr.prefix ?? '') + (pr.initial ?? '') + (pr.suffix ?? ''))
     case 'button':
       return cppString(pr.text ?? el.label)
@@ -251,7 +271,7 @@ function initialValue(ctx: Ctx, plan: Plan): string {
 // ---------- Callback'и ----------
 
 function pwmWrite(ctx: Ctx, plan: Plan, valueExpr: string): string {
-  const pin = pinExpr(ctx.platform, plan.pin!, 'out-pwm')
+  const pin = plan.pin?.pinName ? `ui_pin_${plan.el.id}()` : pinExpr(ctx.platform, plan.pin!, 'out-pwm')
   const max = pwmMax(ctx.p, ctx.platform)
   const v = `constrain(${valueExpr}, 0, ${max})`
   if (ctx.platform === 'esp8266') return `analogWrite(${pin}, ${v});`
@@ -266,12 +286,19 @@ function callbackBody(ctx: Ctx, plan: Plan): string[] {
   const pin = plan.pin
   const inv = pin?.invert
   const dig = (cond: string): string =>
-    `digitalWrite(${pinExpr(ctx.platform, pin!, 'out-digital')}, ${cond} ? ${pinOn(inv, true)} : ${pinOn(inv, false)});`
+    `digitalWrite(${pin!.pinName ? `ui_pin_${el.id}()` : pinExpr(ctx.platform, pin!, 'out-digital')}, ${cond} ? ${pinOn(inv, true)} : ${pinOn(inv, false)});`
+  if (plan.queueString && v) return [
+    '(void)type;',
+    `ui_queueString(ui_pending_${v.name}, sender->value, [](const String& value) {`,
+    `  ${varRef(v)} = ${v.type === 'float' ? 'value.toFloat()' : 'value'};`,
+    ...(plan.cache ? [`  ui_prev_${el.id} = ${plan.cache.expr};`] : []),
+    '});'
+  ]
   switch (el.type) {
     case 'button':
       if (el.props.action === 'toggle') {
-        if (v && v.type === 'bool') out.push(`if (type == B_DOWN) ${v.name} = !${v.name};`)
-        else if (v) out.push(`if (type == B_DOWN) ${v.name} = ${v.name} ? 0 : 1;`)
+        if (v && v.type === 'bool') out.push(`if (type == B_DOWN) ${varRef(v)} = !${varRef(v)};`)
+        else if (v) out.push(`if (type == B_DOWN) ${varRef(v)} = ${varRef(v)} ? 0 : 1;`)
         else if (pin) {
           out.push('static bool st = false;')
           out.push('if (type != B_DOWN) return;')
@@ -279,38 +306,39 @@ function callbackBody(ctx: Ctx, plan: Plan): string[] {
           out.push(dig('st'))
         }
       } else if (v) {
-        if (v.type === 'int') out.push(`if (type == B_DOWN) ${v.name}++;`)
-        else out.push(`${v.name} = (type == B_DOWN);`)
+        if (v.type === 'int') out.push(`if (type == B_DOWN) ${varRef(v)}++;`)
+        else out.push(`${varRef(v)} = (type == B_DOWN);`)
       } else if (pin) out.push(dig('(type == B_DOWN)'))
       break
     case 'pad':
     case 'padCenter':
-      if (v) out.push(`${v.name} = type;`)
+      if (v) out.push(`${varRef(v)} = type;`)
       break
     case 'password':
     case 'time':
-      if (v) out.push(`${v.name} = sender->value;`)
+      if (v) out.push(`${varRef(v)} = sender->value;`)
       break
     case 'switcher':
-      out.push('bool on = (type == S_ACTIVE);')
-      if (v) out.push(v.type === 'bool' ? `${v.name} = on;` : `${v.name} = on ? 1 : 0;`)
-      else if (pin) out.push(dig('on'))
+      out.push('bool ui_switchActive = (type == S_ACTIVE);')
+      if (v) out.push(v.type === 'bool' ? `${varRef(v)} = ui_switchActive;` : `${varRef(v)} = ui_switchActive ? 1 : 0;`)
+      else if (pin) out.push(dig('ui_switchActive'))
       break
     case 'slider':
     case 'number':
       if (v) {
-        if (v.type === 'float') out.push(`${v.name} = sender->value.toFloat();`)
-        else out.push(`${v.name} = sender->value.toInt();`)
+        if (v.type === 'float') out.push(`${varRef(v)} = sender->value.toFloat();`)
+        else if (v.external && v.type === 'int') out.push(`if (!ui_readInteger(sender->value, ${varRef(v)})) return;`)
+        else out.push(`${varRef(v)} = sender->value.toInt();`)
       } else if (pin) {
         out.push('int val = sender->value.toInt();')
         out.push(pwmWrite(ctx, plan, 'val'))
       }
       break
     case 'text':
-      if (v) out.push(`${v.name} = sender->value;`)
+      if (v) out.push(`${varRef(v)} = sender->value;`)
       break
     case 'select':
-      if (v) out.push(v.type === 'int' ? `${v.name} = sender->value.toInt();` : `${v.name} = sender->value;`)
+      if (v) out.push(v.type === 'int' ? `${varRef(v)} = sender->value.toInt();` : `${varRef(v)} = sender->value;`)
       break
   }
   // Для «both»: запоминаем значение, чтобы периодическое обновление не отправляло эхо в UI.
@@ -375,7 +403,7 @@ function updateBlock(ctx: Ctx, plan: Plan): string[] | null {
   let upd: string
   switch (el.type) {
     case 'label':
-      upd = `ESPUI.updateLabel(${id}, cur);`
+      upd = `ESPUI.updateLabel(${id}, ui_escapeLabel(cur));`
       break
     case 'text':
       upd = `ESPUI.updateText(${id}, cur);`
@@ -391,6 +419,9 @@ function updateBlock(ctx: Ctx, plan: Plan): string[] | null {
       break
     default:
       upd = c.type === 'String' ? `ESPUI.updateControlValue(${id}, cur);` : `ESPUI.updateNumber(${id}, cur);`
+      if (c.type.startsWith('decltype(')) {
+        upd = `if ((cur > 0) == ((int)cur > 0) && cur == static_cast<decltype(cur)>((int)cur)) ESPUI.updateNumber(${id}, (int)cur); else ESPUI.updateControlValue(${id}, String(cur));`
+      }
   }
   return [
     `${c.type} cur = ${c.expr};`,
@@ -449,11 +480,17 @@ export function generateWithIssues(
     )
   }
 
+  const hasText = plans.some(({ plan }) => plan.el.type === 'text')
+  const pending = new Set(plans.flatMap(({ plan }) => plan.queueString && plan.variable ? [plan.variable.name] : []))
+  const queueStrings = pending.size > 0
+  const externalNumbers = plans.some(({ plan }) => plan.fromUi && plan.variable?.external && plan.variable.type === 'int' &&
+    (plan.el.type === 'number' || plan.el.type === 'slider'))
   // includes
   L.push('', '#include <Arduino.h>')
   if (platform === 'esp8266') L.push('#include <ESP8266WiFi.h>', '#include <ESPAsyncTCP.h>')
   else L.push('#include <WiFi.h>', '#include <AsyncTCP.h>')
   L.push('#include <ESPAsyncWebServer.h>', '#include <ESPUI.h>')
+  if (queueStrings) L.push('#include <freertos/FreeRTOS.h>', '#include <freertos/portmacro.h>', '#include <new>')
   const dns = !!s.dnsCaptive
   if (dns) L.push('#include <DNSServer.h>')
 
@@ -474,6 +511,7 @@ export function generateWithIssues(
     L.push(`static const char UIGEN_AUTH_USER[] = ${cppString(s.authUser)};`)
     L.push(`static const char UIGEN_AUTH_PASS[] = ${cppString(s.authPass)};`)
   }
+  if (hasText) L.push(`static const char UIGEN_TEXT_JS[] = ${cppString(TEXT_INPUT_SCRIPT)};`)
   // Тема → custom.css (ESPUI.setCustomCSS; строка должна жить всё время работы, поэтому static const char[]).
   const cssRules = themeCssRules(project.theme)
   if (cssRules.length) {
@@ -505,6 +543,20 @@ export function generateWithIssues(
   if (!multiTab && plans.length === 0) L.push('// (нет элементов)')
 
   // кэш
+  if (plans.some(({ plan }) => plan.el.type === 'label' && plan.toUi)) {
+    L.push(
+      '// Отображаем значение как текст, даже если в нём есть HTML.',
+      'static String ui_escapeLabel(String value) {',
+      '  value.replace("&", "&amp;");',
+      '  value.replace("<", "&lt;");',
+      '  value.replace(">", "&gt;");',
+      '  value.replace("\\"", "&quot;");',
+      '  value.replace("\'", "&#39;");',
+      '  return value;',
+      '}',
+      ''
+    )
+  }
   const caches = plans.filter((x) => x.plan.cache)
   if (caches.length) {
     L.push('', '// ---- Последние отправленные в UI значения (чтобы не слать повторно) ----')
@@ -512,6 +564,51 @@ export function generateWithIssues(
   }
 
   // callback'и
+  if (externalNumbers) L.push(
+    '', '#include <errno.h>', '#include <limits>', '#include <stdlib.h>',
+    'template <typename T> static bool ui_readInteger(const String& value, T& target) {',
+    '  const char* text = value.c_str();',
+    '  char* end = nullptr;',
+    '  const char start = *text == \'-\' || *text == \'+\' ? text[1] : *text;',
+    '  if (start < \'0\' || start > \'9\') return false;',
+    '  errno = 0;',
+    '  if (std::numeric_limits<T>::is_signed) {',
+    '    const long long n = strtoll(text, &end, 10);',
+    '    if (errno == ERANGE || *end || n < (std::numeric_limits<T>::min)() || n > (std::numeric_limits<T>::max)()) return false;',
+    '    target = static_cast<T>(n);',
+    '  } else {',
+    '    const unsigned long long n = strtoull(text, &end, 10);',
+    '    if (*text == \'-\' || errno == ERANGE || *end || n > (std::numeric_limits<T>::max)()) return false;',
+    '    target = static_cast<T>(n);',
+    '  }',
+    '  return true;',
+    '}'
+  )
+  if (queueStrings) L.push(
+    '',
+    '// Для каждой переменной ждёт последнее значение. Скетч применяет его в ui_loop().',
+    'struct ui_StringUpdate { String* value; void (*apply)(const String&); };',
+    'static portMUX_TYPE ui_pendingLock = portMUX_INITIALIZER_UNLOCKED;',
+    ...[...pending].map((name) => `static ui_StringUpdate ui_pending_${name}{};`),
+    'static void ui_queueString(ui_StringUpdate& slot, const String& value, void (*apply)(const String&)) {',
+    '  auto* copy = new (std::nothrow) String(value);',
+    '  if (!copy || copy->length() != value.length()) { delete copy; return; }',
+    '  portENTER_CRITICAL(&ui_pendingLock);',
+    '  auto* previous = slot.value;',
+    '  slot = {copy, apply};',
+    '  portEXIT_CRITICAL(&ui_pendingLock);',
+    '  delete previous;',
+    '}',
+    'static void ui_applyPending(ui_StringUpdate& slot) {',
+    '  portENTER_CRITICAL(&ui_pendingLock);',
+    '  const ui_StringUpdate ui_update = slot;',
+    '  slot = {};',
+    '  portEXIT_CRITICAL(&ui_pendingLock);',
+    '  if (!ui_update.value) return;',
+    '  ui_update.apply(*ui_update.value);',
+    '  delete ui_update.value;',
+    '}'
+  )
   const userFns = new Map<string, string[]>() // имя → описания элементов
   const userFnOwner = new Map<string, string>()
   for (const { plan } of plans)
@@ -531,6 +628,9 @@ export function generateWithIssues(
   if (cbs.length) {
     L.push('', '// ---- Callback\'и: UI → устройство ----')
     for (const { plan } of cbs) {
+      if (plan.pin?.pinName && (plan.pin.mode === 'digital' || ctx.opts.ledcApi !== 'v2' || ctx.platform === 'esp8266')) {
+        L.push(`static int ui_pin_${plan.el.id}() { return ${plan.pin.pinName}; }`)
+      }
       L.push(
         ...tg(plan.el.id, 'callback', [
           `void cb_${plan.el.id}(Control* sender, int type) {`,
@@ -573,6 +673,7 @@ export function generateWithIssues(
   const setup: string[] = []
   // пины
   const pinLines: string[] = []
+  if (platform === 'esp8266' && plans.some(({ plan }) => plan.pin?.mode === 'analog' && plan.fromUi)) pinLines.push('analogWriteRange(1023);')
   for (const { plan } of plans) {
     const b = plan.pin
     if (!b) continue
@@ -658,6 +759,7 @@ export function generateWithIssues(
       if (el.type === 'graph' && el.props.clearOnStart) clears.push(...tg(el.id, 'control', [`ESPUI.clearGraph(${el.id});`]))
     }
   }
+  if (hasText) after.push('ESPUI.setCustomJS(UIGEN_TEXT_JS);')
   if (cssRules.length) after.push('ESPUI.setCustomCSS(UIGEN_CUSTOM_CSS);')
   if (after.length) setup.push('', '// Оформление (до begin)', ...after)
   setup.push('', '// Запуск веб-интерфейса')
@@ -667,6 +769,7 @@ export function generateWithIssues(
 
   // ui_loop
   L.push('', '// ---- Периодическое обновление: устройство → UI ----', 'inline void ui_loop() {')
+  for (const name of pending) L.push(`  ui_applyPending(ui_pending_${name});`)
   const blocks: string[][] = []
   const fast: string[][] = []
   const wrapBlock = (id: string, b: string[]): string[] => tg(id, 'update', ['{', ...indent(b, 2), '}'])
@@ -691,18 +794,22 @@ export function generateWithIssues(
   return { code: done.lines.join('\n'), issues, regions: done.regions }
 }
 
-/**
- * Вставляет сгенерированный блок в существующий файл: заменяет текст между маркерами,
- * остальное (ручной код вне маркеров) сохраняет. Если маркеров нет — возвращает generated.
- */
-export function mergeGenerated(existing: string | null | undefined, generated: string): string {
-  if (!existing) return generated
-  const b = existing.indexOf(GEN_BEGIN)
-  const e = existing.indexOf(GEN_END)
-  const gb = generated.indexOf(GEN_BEGIN)
-  const ge = generated.indexOf(GEN_END)
-  if (b < 0 || e < b || gb < 0 || ge < gb) return generated
-  return existing.slice(0, b) + generated.slice(gb, ge + GEN_END.length) + existing.slice(e + GEN_END.length)
+/** Заменяет только строки между целыми и однозначными маркерами. */
+function generatedRegion(text: string): { start: number; end: number; newline: string } | null {
+  const marks = [...text.matchAll(/^\/\/ <<GEN (?:BEGIN|END)>>\r?$/gm)]
+  if (marks.length !== 2 || marks[0][0].trimEnd() !== GEN_BEGIN || marks[1][0].trimEnd() !== GEN_END) return null
+  const start = marks[0].index + marks[0][0].length + 1
+  const end = marks[1].index
+  return start <= end ? { start, end, newline: marks[0][0].endsWith('\r') ? '\r\n' : '\n' } : null
+}
+
+export function mergeGenerated(existing: string | null | undefined, generated: string): string | null {
+  if (existing == null) return generated
+  const prior = generatedRegion(existing)
+  const next = generatedRegion(generated)
+  if (!prior || !next) return null
+  const body = generated.slice(next.start, next.end).replace(/\r?\n/g, prior.newline)
+  return existing.slice(0, prior.start) + body + existing.slice(prior.end)
 }
 
 export { hasErrors }

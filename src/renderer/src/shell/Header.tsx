@@ -1,3 +1,4 @@
+import { sameBoardTarget } from './guide'
 import { useWorkspaceHeaderContext, WorkspaceHeaderActions, WorkspaceTitle } from './WorkspaceHeader'
 import type { WorkspaceMenuAction } from './WorkspaceTools'
 // Верхняя панель: проверка/загрузка, выбор платы и порта, быстрые действия.
@@ -29,7 +30,7 @@ function OptionsPopover({ onClose }: { onClose: () => void }): ReactNode {
   return (
     <div className="popover options-pop" ref={ref} role="dialog" aria-label="Параметры платы" data-testid="options-pop">
       <div className="pop-head"><span className="grow">Параметры платы</span><button className="icon-btn" aria-label="Закрыть" onClick={onClose}><Icon name="x" size={14} /></button></div>
-      <div className="bo-body"><BoardOptionsForm fqbn={fqbn} onChange={(next) => set({ fqbn: next })} /></div>
+      <div className="bo-body"><BoardOptionsForm fqbn={fqbn} onChange={(next) => set({ fqbn: next, ...(!sameBoardTarget(fqbn, next) ? { port: ''} : {}) })} /></div>
       <div className="bo-hint dim small">Параметры записываются в sketch.yaml проекта и подставляются при проверке и загрузке.</div>
     </div>
   )
@@ -51,7 +52,7 @@ function BoardPopover({ onClose, trigger }: { onClose: () => void; trigger: Reac
   const shown = rows.filter((r) => tokens.every((t) => (r.name + ' ' + r.fqbn).toLowerCase().includes(t)))
   const groups = GROUP_ORDER.map((g) => ({ g, items: shown.filter((r) => groupOf(r.fqbn) === g) })).filter((x) => x.items.length)
   const current = matchRow(rows, fqbn)?.fqbn
-  const detected = ports.flatMap((p) => p.boards.filter((b) => b.fqbn).map((b) => ({ port: p.address, name: b.name, fqbn: b.fqbn! })))
+  const detected = ports.filter((p) => p.identification === 'fresh').flatMap((p) => p.boards.filter((b) => b.fqbn).map((b) => ({ port: p.address, name: b.name, fqbn: b.fqbn! })))
 
   const pick = (r: BoardRow): void => {
     if (!r.installed) {
@@ -60,7 +61,8 @@ function BoardPopover({ onClose, trigger }: { onClose: () => void; trigger: Reac
       onClose()
       return
     }
-    set({ fqbn: r.fqbn, ...(baseFqbn(r.fqbn) !== baseFqbn(fqbn) ? { port: '' } : {}) })
+    const next = keepOptions(fqbn, r.fqbn)
+    set({ fqbn: next, ...(!sameBoardTarget(fqbn, next) ? { port: '' } : {}) })
     onClose()
   }
 
@@ -128,7 +130,7 @@ function PortPopover({ onClose, trigger }: { onClose: () => void; trigger?: Reac
               finish()
             }}>
             <Icon name="plug" size={14} />
-            <span className="grow">{p.address}{p.boards[0] ? <span className="dim"> · {p.boards[0].name}</span> : p.label && p.label !== p.address ? <span className="dim"> · {p.label}</span> : null}</span>
+            <span className="grow">{p.address}{p.identification === 'fresh' && p.boards[0] ? <span className="dim"> · {p.boards[0].name}</span> : p.label && p.label !== p.address ? <span className="dim"> · {p.label}</span> : null}</span>
             {p.address === port && <Icon name="check" size={14} />}
           </button>
         ))}

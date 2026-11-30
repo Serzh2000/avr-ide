@@ -5,6 +5,7 @@ import type { BuildConfiguration, DebugLevel, Optimization, ProProject } from '.
 import { DEBUG_LEVELS, OPTIMIZATIONS } from '../../../main/pro/project/types'
 import { promptDialog } from '../shell/dialogs'
 import { Button, Dialog, Field, Select } from '../shell/kit'
+import { useProject } from '../shell/project'
 import { useUi } from '../shell/ui'
 import { useProBuild } from './buildStore'
 import { useProStore } from './proStore'
@@ -19,7 +20,10 @@ const DEFINE_RE = /^[A-Za-z_][A-Za-z0-9_]*(=\S*)?$/
 const splitWords = (s: string): string[] => s.split(/[\s,;]+/).filter(Boolean)
 
 export default function ConfigDialog(): ReactNode {
-  const project = useProStore((s) => s.project)!
+  const [{ project, manifestHash, revision }] = useState(() => {
+    const { project, manifestHash } = useProStore.getState()
+    return { project: project!, manifestHash, revision: useProject.getState().projectRevision }
+  })
   const active = useProStore((s) => s.config)
   const setDialog = useProBuild((s) => s.setDialog)
   const [cfgs, setCfgs] = useState<ProProject['configurations']>(() => JSON.parse(JSON.stringify(project.configurations)) as ProProject['configurations'])
@@ -50,7 +54,7 @@ export default function ConfigDialog(): ReactNode {
   }
 
   const save = async (): Promise<void> => {
-    if (busy) return
+    if (busy || !manifestHash) return
     const configurations = commit()
     for (const [configName, config] of Object.entries(configurations)) {
       const invalid = config.defines.find((define) => !DEFINE_RE.test(define))
@@ -61,7 +65,7 @@ export default function ConfigDialog(): ReactNode {
     }
     setBusy(true); setErr(null)
     try {
-      const r = await window.api.pro.saveProject({ ...project, configurations })
+      const r = await window.api.pro.saveProject({ configurations }, manifestHash, revision)
       if (!r.ok) { setErr(r.error); return }
       await useProStore.getState().reloadProject()
       if (!configurations[useProStore.getState().config]) useProStore.getState().setConfig('Debug')

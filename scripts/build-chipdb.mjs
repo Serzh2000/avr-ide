@@ -35,6 +35,8 @@ const CHIPS = [
     ram: [['SRAM1', 'SRAM1_BASE', 'macro:SRAM1_SIZE_MAX', 'ram'], ['SRAM2', 'SRAM2_BASE', 'macro:SRAM2_SIZE', 'ram'], ['CCMSRAM', 'CCMSRAM_BASE', 'macro:CCMSRAM_SIZE', 'ram']] },
   { id: 'stm32g474re', variant: 'E', name: 'STM32G474RET6', xml: [['STM32G474R(B-C-E)Tx.xml', 'LQFP64']], flashIdx: 2, hdr: 'stm32g474xx', define: 'STM32G474xx', repo: 'g4', svd: 'stm32g4/STM32G474.svd', ocd: 'stm32g4x.cfg', linker: 'STM32G474RETX_FLASH.ld',
     ram: [['SRAM1', 'SRAM1_BASE', 'macro:SRAM1_SIZE_MAX', 'ram'], ['SRAM2', 'SRAM2_BASE', 'macro:SRAM2_SIZE', 'ram'], ['CCMSRAM', 'CCMSRAM_BASE', 'macro:CCMSRAM_SIZE', 'ram']] },
+  { id: 'stm32l432kc', variant: 'C', name: 'STM32L432KCU6', xml: [['STM32L432K(B-C)Ux.xml', 'UFQFPN32']], flashIdx: 1, hdr: 'stm32l432xx', define: 'STM32L432xx', repo: 'l4', svd: 'stm32l4/STM32L432.svd', ocd: 'stm32l4x.cfg', linker: null,
+    ram: [['SRAM1', 'SRAM1_BASE', 'macro:SRAM1_SIZE_MAX', 'ram'], ['SRAM2', 'SRAM2_BASE', 'macro:SRAM2_SIZE', 'ram']] },
   { id: 'stm32l476rg', variant: 'G', name: 'STM32L476RGT6', xml: [['STM32L476R(C-E-G)Tx.xml', 'LQFP64']], flashIdx: 2, hdr: 'stm32l476xx', define: 'STM32L476xx', repo: 'l4', svd: 'stm32l4/STM32L476.svd', ocd: 'stm32l4x.cfg', linker: null,
     ram: [['SRAM1', 'SRAM1_BASE', 'macro:SRAM1_SIZE_MAX', 'ram'], ['SRAM2', 'SRAM2_BASE', 'macro:SRAM2_SIZE', 'ram']] },
   { id: 'stm32l053r8', variant: '8', name: 'STM32L053R8T6', xml: [['STM32L053R(6-8)Tx.xml', 'LQFP64']], flashIdx: 1, hdr: 'stm32l053xx', define: 'STM32L053xx', repo: 'l0', svd: 'stm32l0/STM32L053.svd', ocd: 'stm32l0.cfg', linker: null,

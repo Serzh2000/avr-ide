@@ -2,6 +2,7 @@
 import type { Probe } from '../../../main/pro/interfaces'
 import { normalizeProgrammerKind, programmerLabel } from '../../../shared/pro/programmers'
 import type { ProgrammerKind } from '../../../shared/pro/programmers'
+import { useProject } from '../shell/project'
 import { useUi } from '../shell/ui'
 import { useHw } from './hwStore'
 import { useProStore } from './proStore'
@@ -32,12 +33,12 @@ export function initProgrammer(): void {
 /** Меняет тип программатора в avride.project.json. Устройство не трогает. */
 export async function setProgrammerKind(kind: ProgrammerKind): Promise<void> {
   const st = useProStore.getState()
-  if (!st.project || st.project.programmer.kind === kind) return
+  if (!st.project || !st.manifestHash || st.project.programmer.kind === kind) return
   if (useHw.getState().swo.status !== 'off' || useHw.getState().debug.status !== 'off' || useHw.getState().flash.status === 'running') {
     useUi.getState().notify('Сначала остановите отладку, SWO или прошивку: тип программатора менять нельзя, пока он занят.', { kind: 'error' })
     return
   }
-  const r = await window.api.pro.saveProject({ ...st.project, programmer: { ...st.project.programmer, kind } })
+  const r = await window.api.pro.saveProject({ programmer: { ...st.project.programmer, kind } }, st.manifestHash, useProject.getState().projectRevision)
   if (!r.ok) { useUi.getState().notify(r.error, { kind: 'error' }); return }
   await st.reloadProject()
   initProgrammer()

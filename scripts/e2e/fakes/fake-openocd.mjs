@@ -35,14 +35,18 @@ const header = async () => {
     err(`Info : Using CMSIS-DAPv2 interface with VID:PID=0x0d28:0x0204, serial=${serial ?? 'unknown'}`)
   }
 }
-const fail = (lines) => { for (const l of lines) err(l); process.exit(1) }
+const fail = async (lines) => {
+  for (const l of lines) err(l)
+  await new Promise((resolve) => process.stderr.write('', resolve))
+  process.exit(1)
+}
 
-if (mode === 'noprobe') fail(iface === 'jlink' ? ['Error: No J-Link device found'] : iface === 'cmsis-dap' ? ['Error: unable to find a matching CMSIS-DAP device'] : ['Error: open failed', 'Error: No ST-LINK detected'])
+if (mode === 'noprobe') await fail(iface === 'jlink' ? ['Error: No J-Link device found'] : iface === 'cmsis-dap' ? ['Error: unable to find a matching CMSIS-DAP device'] : ['Error: open failed', 'Error: No ST-LINK detected'])
 if (mode === 'nodriver') fail(iface === 'jlink' ? ['Error: Failed to open device: access error'] : iface === 'cmsis-dap' ? ['Error: libusb_open() failed with LIBUSB_ERROR_NOT_SUPPORTED', 'Error: unable to find a matching CMSIS-DAP device'] : ['Error: libusb_open() failed with LIBUSB_ERROR_NOT_SUPPORTED', 'Error: open failed'])
 await header()
-if (mode === 'nopower') fail(['Error: init mode failed (unable to connect to the target)'])
-if (mode === 'wrongid') fail(['Warn : UNEXPECTED idcode: 0x2ba01477', 'Error: expected 1 of 1: 0x1ba01477'])
-if (mode === 'rdp') fail(['Info : [stm32f1x.cpu] Cortex-M3 r1p1 processor detected', 'Error: device is protected'])
+if (mode === 'nopower') await fail(['Error: init mode failed (unable to connect to the target)'])
+if (mode === 'wrongid') await fail(['Warn : UNEXPECTED idcode: 0x2ba01477', 'Error: expected 1 of 1: 0x1ba01477'])
+if (mode === 'rdp') await fail(['Info : [stm32f1x.cpu] Cortex-M3 r1p1 processor detected', 'Error: device is protected'])
 err('Info : [stm32f1x.cpu] Cortex-M3 r1p1 processor detected')
 err('Info : device id = 0x20036410')
 err('Info : flash size = 64 KiB')
@@ -50,7 +54,7 @@ err('Info : flash size = 64 KiB')
 const gdb = cmds.find((c) => /^gdb_port \d+/.test(c))
 const swo = cmds.map((c) => /-output :(\d+)/.exec(c)).find(Boolean)
 if (swo) {
-  if (mode === 'notpiu') fail(['Error: SWO: в целевом файле нет блока TPIU'])
+  if (mode === 'notpiu') await fail(['Error: SWO: в целевом файле нет блока TPIU'])
   const port = Number(swo[1])
   // ITM: однобайтные пакеты SWIT порта 0 (как ITM_SendChar)
   const swit = (port0, text) => Buffer.concat([...Buffer.from(text, 'utf8')].map((c) => Buffer.from([(port0 << 3) | 1, c])))
@@ -81,23 +85,34 @@ if (swo) {
   err(`Info : Listening on port ${port} for gdb connections`)
   setInterval(() => undefined, 1 << 30)
 } else {
-  const prog = cmds.find((c) => /^program /.test(c))
+  const destructive = cmds.find((c) => /^program /m.test(c) || /erase_sector/.test(c))
+  if (destructive) {
+    const write = destructive.search(/^program |flash erase_sector/m)
+    const check = destructive.indexOf('echo AVRIDE_CHIP_MATCH')
+    if (check < 0 || check > write || !destructive.includes('read_memory')) await fail(['Error: проверка кристалла должна идти перед записью'])
+    if (mode === 'wrongchip') await fail(['Error: AVRIDE_WRONG_CHIP'])
+    err('AVRIDE_CHIP_MATCH')
+  }
+  const prog = destructive?.split('\n').find((c) => /^program /.test(c))
   if (prog) {
     await sleep(150)
     err('** Programming Started **')
     await sleep(300)
     err('** Programming Finished **')
     await sleep(100)
-    if (mode === 'verifyfail') fail(['** Verify Started **', 'Error: checksum mismatch - attempting binary compare', '** Verify Failed **'])
+    if (mode === 'verifyfail') await fail(['** Verify Started **', 'Error: checksum mismatch - attempting binary compare', '** Verify Failed **'])
     if (/ verify/.test(prog)) { err('** Verify Started **'); await sleep(150); err('** Verified OK **') }
     if (/ reset/.test(prog)) err('** Resetting Target **')
     err('wrote 2048 bytes from file build/Debug/app.elf in 0.512345s (3.904 KiB/s)')
   } else if (cmds.some((c) => /erase_sector/.test(c))) {
     await sleep(200)
-    err('Info : erased sectors 0 through 63 on flash bank 0 (имитация)')
+    if (!cmds.some((c) => c.includes('foreach bank [flash list]') && c.includes('foreach bank $banks { flash erase_sector $bank 0 last }'))) {
+      fail(['Error: не перечислены все банки внутренней Flash'])
+    }
+    for (const bank of [0, 1]) err(`Info : erased sectors 0 through 63 on flash bank ${bank} (имитация)`)
+    err('AVRIDE_FLASH_ERASED')
   } else if (cmds.includes('targets')) {
     err('    TargetName         Type       Endian TapName            State')
     err(` 0* stm32f1x.cpu      ${iface === 'stlink' ? 'hla_target' : 'cortex_m'} little stm32f1x.cpu       running`)
   }
-  process.exit(0)
 }

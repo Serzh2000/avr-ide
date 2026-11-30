@@ -1,14 +1,16 @@
+import { createHash } from 'node:crypto'
+import { checkedPath, decodeUtf8, readOptional, writeAtomic } from '../../files/safe-file'
 // IPC сборки Pro-режима: компилятор (поиск, путь, установка), пакет поддержки чипа (CMSIS), сборка, очистка, отчёт о размере, экспорт Makefile/CMake,
 // сохранение конфигураций. Долгие операции идут в тех же событиях cli:log / cli:done, что и операции Arduino-режима, поэтому панель «Вывод»,
 // «Проблемы» и строка состояния работают без изменений; ход (подпись и процент) — событие pro:progress.
 import { BrowserWindow, dialog, ipcMain } from 'electron'
 import type { WebContents } from 'electron'
-import { mkdir, readFile, stat, writeFile } from 'fs/promises'
+import { mkdir, stat } from 'fs/promises'
 import { dirname, join } from 'path'
 import { UserError, guard, needRoot, openedProject } from '../../files/ipc'
 import type { CliResult } from '../../cli/types'
 import type { ProjectContext } from '../interfaces'
-import { generateLinkerScript } from './linkerGen'
+import { EXTRA_RAM_INIT, EXTRA_RAM_SOURCE, generateLinkerScript } from './linkerGen'
 import { EXPORT_FILES, exportFiles } from './exportBuild'
 import { BuildBlocked, isBlocked } from './provider'
 import type { ArmGccBuildProvider } from './provider'
@@ -16,7 +18,7 @@ import { InstallError, TOOLCHAIN_PKG, binFromUserPath, gccName, installToolchain
 import { invalidateToolchain, resolveToolchain, setToolchainPath, toolchainStatus } from './toolchainStore'
 import type { BuildReportDto, PreflightResult, ProProgressEvent } from './types'
 import { chipRecordForProject, installSupport, supportStatus } from '../support/support'
-import { serializeProject } from '../project/serialize'
+import { parseProjectText, serializeProject } from '../project/serialize'
 import { validateProject, formatIssues } from '../project/validate'
 import type { ProProject } from '../project/types'
 
@@ -72,9 +74,18 @@ async function loadProject(deps: BuildIpcDeps, configuration: unknown): Promise<
 }
 
 const GENERATED = '# Создан AVR IDE'
-const isOurs = async (p: string): Promise<boolean | null> => {
-  const t = await readFile(p, 'utf8').catch(() => null)
-  return t === null ? null : t.startsWith(GENERATED)
+type ActiveProject = ReturnType<typeof openedProject>
+async function projectFile(project: ActiveProject, name: string) {
+  const requested = join(project.root, name)
+  const path = await checkedPath(project.root, requested, project.identity)
+  const before = await readOptional(path)
+  return { name, before, write: (text: string) => writeAtomic(path, text, async () => {
+    if (openedProject().revision !== project.revision || path !== await checkedPath(project.root, requested, project.identity)) {
+      throw new UserError('Проект или путь файла сменился.')
+    }
+    const current = await readOptional(path)
+    if (before ? !current?.equals(before) : current !== null) throw new UserError(`Файл ${name} изменился. Повторите действие.`)
+  }, before === null) }
 }
 
 export function registerBuildIpc(deps: BuildIpcDeps): void {
@@ -182,38 +193,67 @@ export function registerBuildIpc(deps: BuildIpcDeps): void {
 
   // ----- скрипт компоновки -----
   ipcMain.handle('pro:generate-linker', (_e, force: unknown) => guard(async () => {
-    const root = needRoot()
+    const opened = openedProject()
+    const { root, identity } = opened
     const r = await deps.readProject(root)
     if (!r.found || !r.ok) throw new UserError('Нет корректного avride.project.json.')
     const p = r.project
-    const abs = join(root, ...p.linkerScript.split('/'))
-    const had = !!(await stat(abs).catch(() => null))
+    const requested = join(root, p.linkerScript)
+    const abs = await checkedPath(root, requested, identity)
+    const before = await readOptional(abs)
+    const had = before !== null
+    if (before) decodeUtf8(before)
     if (had && force !== true) throw new UserError(`Скрипт ${p.linkerScript} уже есть; чтобы заменить его, подтвердите.`)
     await mkdir(dirname(abs), { recursive: true })
-    await writeFile(abs, generateLinkerScript(p.target.memory, { chip: p.target.chip }), 'utf8')
+    if (p.target.memory.extra?.length) {
+      if (openedProject().revision !== opened.revision) throw new UserError('Проект сменился.')
+      await mkdir(await checkedPath(root, join(root, 'src'), identity), { recursive: true })
+      const hook = await projectFile(opened, EXTRA_RAM_INIT)
+      if (hook.before && hook.before.toString('utf8') !== EXTRA_RAM_SOURCE) throw new UserError('Файл запуска дополнительной памяти уже изменён.')
+      if (!hook.before) await hook.write(EXTRA_RAM_SOURCE)
+    }
+    await writeAtomic(abs, generateLinkerScript(p.target.memory, { chip: p.target.chip }), async () => {
+      if (openedProject().revision !== opened.revision || abs !== await checkedPath(root, requested, identity)) {
+        throw new UserError('Проект или путь файла сменился.')
+      }
+      const current = await readOptional(abs)
+      if (before ? !current?.equals(before) : current !== null) {
+        throw new UserError('Скрипт компоновки изменился. Повторите попытку.')
+      }
+    }, !had)
     return { path: p.linkerScript, replaced: had }
   }))
 
   // ----- экспорт сборки -----
   ipcMain.handle('pro:export-build', (_e, overwrite: unknown) => guard(async () => {
-    const root = needRoot()
+    const opened = openedProject()
+    const { root } = opened
     const r = await deps.readProject(root)
     if (!r.found || !r.ok) throw new UserError('Нет корректного avride.project.json.')
     const sources = await provider.walkSources(root, r.project)
     const files = exportFiles({ project: r.project, sources, deviceDefine: chipRecordForProject(r.project)?.files.define })
-    const foreign: string[] = []
-    for (const name of EXPORT_FILES) { const ours = await isOurs(join(root, name)); if (ours === false) foreign.push(name) }
+    const targets = await Promise.all(EXPORT_FILES.map((name) => projectFile(opened, name)))
+    const foreign = targets.filter(({ before }) => before && !before.toString('utf8').startsWith(GENERATED)).map(({ name }) => name)
     if (foreign.length && overwrite !== true) throw new UserError(`В папке проекта уже есть ${foreign.join(' и ')}, созданн${foreign.length > 1 ? 'ые' : 'ый'} не AVR IDE. Подтвердите замену.`)
-    for (const name of EXPORT_FILES) await writeFile(join(root, name), files[name], 'utf8')
+    for (const target of targets) await target.write(files[target.name as keyof typeof files])
     return { files: [...EXPORT_FILES] }
   }))
 
   // ----- конфигурации и параметры проекта -----
-  ipcMain.handle('pro:save-project', (_e, raw: unknown) => guard(async () => {
-    const root = needRoot()
-    const v = validateProject(raw)
+  ipcMain.handle('pro:save-project', (_e, patch: Partial<Pick<ProProject, 'configurations' | 'programmer'>>, manifestHash: unknown, revision: unknown) => guard(async () => {
+    const opened = openedProject()
+    const target = await projectFile(opened, 'avride.project.json')
+    if (revision !== opened.revision || !target.before || manifestHash !== createHash('sha256').update(target.before).digest('hex')) {
+      throw new UserError('Файл проекта изменился. Откройте настройки заново.')
+    }
+    const base = parseProjectText(decodeUtf8(target.before))
+    if (!base.ok) throw new UserError(formatIssues(base.errors))
+    const v = validateProject({ ...base.project,
+      configurations: patch?.configurations ?? base.project.configurations,
+      programmer: patch?.programmer ?? base.project.programmer
+    })
     if (!v.ok) throw new UserError(formatIssues(v.errors))
-    await writeFile(join(root, 'avride.project.json'), serializeProject(v.project), 'utf8')
+    await target.write(serializeProject(v.project))
     return { warnings: v.warnings.length }
   }))
 }

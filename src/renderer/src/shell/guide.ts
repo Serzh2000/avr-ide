@@ -1,5 +1,5 @@
 import { libConflictBanner } from './libConflicts'
-import { baseFqbn } from '../../../main/cli/fqbn'
+import { baseFqbn, fqbnOptions } from '../../../main/cli/fqbn'
 import type { PortPolicy } from '../../../main/cli/fqbn'
 import type { PortInfo } from '../../../main/cli/types'
 import type { BuildSource } from '../build/useBuild'
@@ -38,13 +38,18 @@ export function samePort(a: string, b: string): boolean {
   return /^COM\d+$/i.test(a) ? a.toUpperCase() === b.toUpperCase() : a === b
 }
 
+export function sameBoardTarget(a: string, b: string): boolean {
+  return baseFqbn(a) === baseFqbn(b) && fqbnOptions(a).pnum === fqbnOptions(b).pnum
+}
+
 export function uploadPortIssue(fqbn: string, policy: PortPolicy, port: string, ports: readonly PortInfo[]): UploadPortIssue {
   if (policy === 'none') return null
   if (!port) return policy === 'required' ? 'missing' : null
-  const connected = ports.find((p) => samePort(p.address, port))
+  const connected = ports.find((p) => samePort(p.address, port) || p.aliases?.includes(port))
   if (!connected) return 'disconnected'
+  if (connected.identification !== 'fresh') return null
   const identified = connected.boards.flatMap((b) => b.fqbn ? [b.fqbn] : [])
-  return identified.length > 0 && !identified.some((board) => baseFqbn(board) === baseFqbn(fqbn)) ? 'mismatch' : null
+  return identified.length > 0 && !identified.some((board) => baseFqbn(board) === baseFqbn(fqbn) && (!fqbnOptions(board).pnum || sameBoardTarget(board, fqbn))) ? 'mismatch' : null
 }
 
 export function currentBuildResult<T extends { source?: BuildSource }>(result: T | null, root: string | null, fqbn: string, revision: number): T | null {

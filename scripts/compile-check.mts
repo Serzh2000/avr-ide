@@ -62,16 +62,13 @@ function arg(name: string): string | undefined {
 }
 const boardKeys = (arg('boards') ?? 'esp32,esp8266').split(',').map((s) => s.trim()).flatMap((k) => GROUPS[k] ?? [k])
 const only = arg('only')
+if (process.argv.includes('--only') && (!only || only.startsWith('--'))) throw new Error('После --only укажите имя примера.')
 /** Вариант LEDC-API ядра ESP32: v3 (ядро 3.x, по умолчанию) или v2 (ядро 2.x: ledcSetup/ledcAttachPin). */
 const ledcApi: 'v2' | 'v3' = arg('ledc') === 'v2' ? 'v2' : 'v3'
 
 const exeName = process.platform === 'win32' ? 'arduino-cli.exe' : 'arduino-cli'
 const local = join(root, 'resources', exeName)
 const cli = existsSync(local) ? local : exeName
-if (spawnSync(cli, ['version'], { encoding: 'utf8' }).status !== 0) {
-  console.error('arduino-cli не найден (положите в resources/ или добавьте в PATH)')
-  process.exit(2)
-}
 
 interface Sketch { name: string; files: Record<string, string> }
 
@@ -110,6 +107,7 @@ function sketchesFor(platform: Plat, fqbn: string): Sketch[] {
       const p = wd.createDefaultProject('pico-w')
       const ino = 'float temperature = 21.5f;\nbool enabled = false;\nvoid setup() { Serial.begin(115200); }\nvoid loop() {}\n'
       p.wifi.ssid = 'testnet'
+      p.wifi.apPassword = 'pico-panel-test'
       p.device.port = 8080
       p.variables = [{ name: 'temperature', type: 'float', init: '', external: true }, { name: 'enabled', type: 'bool', init: '', external: true }]
       const sensor = wd.createBlock('sensor', 'reading')
@@ -263,7 +261,8 @@ void loop() {}
 
   for (const t of wd.TEMPLATES) {
     const p = t.build(platform)
-    wifi(p)
+    p.wifi.apPassword = 'compile-panel-test-123'
+    if (t.id !== 'wifiportal' && t.id !== 'site') wifi(p)
     p.device.ledcApi = ledcApi
     const c = wd.generateCpp(p)
     out.push({ name: `web_${t.id}`, files: { 'web_generated.h': c.header, [`web_${t.id}.ino`]: c.sketch } })
@@ -273,6 +272,7 @@ void loop() {}
     const spec = wd.defaultWizardSpec(platform)
     spec.title = st.title2
     spec.items = wd.starterItems(platform, st)
+    spec.wifi.apPassword = 'compile-panel-test-123'
     const p = wd.buildFromWizard(spec, platform)
     p.device.ledcApi = ledcApi
     const c = wd.generateCpp(p)
@@ -281,7 +281,8 @@ void loop() {}
   // веб-конструктор: по одному блоку каждого типа (переменные, журнал, таблица, WiFi-форма, OTA, пины, несколько страниц)
   {
     const p = wd.createProject(platform)
-    wifi(p)
+    p.wifi.mode = 'ap'
+    p.wifi.apPassword = 'compile-panel-test-123'
     p.pages = [{ id: 'home', title: 'Главная' }, { id: 'more', title: 'Ещё' }]
     p.variables = [
       { name: 'sv', type: 'String', init: 'abc' },
@@ -290,6 +291,7 @@ void loop() {}
       { name: 'fv', type: 'float', init: '1.5' },
       { name: 'wsid', type: 'String', init: '' },
       { name: 'wpass', type: 'String', init: '' },
+      { name: 'padValue', type: 'String', init: '' },
       { name: 'wsave', type: 'bool', init: 'false' }
     ]
     const sec = wd.createBlock('section', 'all')
@@ -307,7 +309,7 @@ void loop() {}
     by('textarea1').binding = v('sv', 'fromUi')
     by('log1').binding = v('sv', 'toUi')
     by('badge1').binding = v('iv', 'toUi')
-    by('pad1').binding = v('sv', 'fromUi')
+    by('pad1').binding = v('padValue', 'fromUi')
     by('clock1').props.clockMode = 'uptime'
     by('clock1').binding = v('iv', 'toUi')
     by('table1').props.rows = ['A|B', 'x|{fv}', 'y|{iv}'].join(String.fromCharCode(10))
@@ -325,18 +327,24 @@ void loop() {}
   return out
 }
 
+const selected = boardKeys.map((key) => {
+  const board = BOARDS[key]
+  if (!board) throw new Error(`Неизвестная плата «${key}». Доступны: ${Object.keys(BOARDS).join(', ')}.`)
+  const sketches = sketchesFor(board.platform, board.fqbn).filter((s) => !only || s.name === only)
+  if (only && arg('boards') && !sketches.length) throw new Error(`Для платы «${key}» нет примера «${only}».`)
+  return { key, board, sketches }
+})
+if (!selected.some((entry) => entry.sketches.length)) throw new Error(`Пример «${only}» не найден для выбранных плат.`)
+if (spawnSync(cli, ['version'], { encoding: 'utf8' }).status !== 0) {
+  console.error('arduino-cli не найден (положите в resources/ или добавьте в PATH)')
+  process.exit(2)
+}
 const tmp = mkdtempSync(join(tmpdir(), 'avride-check-'))
 let failed = 0
 let total = 0
 try {
-  for (const key of boardKeys) {
-    const b = BOARDS[key]
-    if (!b) {
-      console.error(`неизвестная плата «${key}» (есть: ${Object.keys(BOARDS).join(', ')})`)
-      process.exit(2)
-    }
-    for (const s of sketchesFor(b.platform, b.fqbn)) {
-      if (only && s.name !== only) continue
+  for (const { key, board: b, sketches } of selected) {
+    for (const s of sketches) {
       const dir = join(tmp, key, s.name)
       mkdirSync(dir, { recursive: true })
       for (const [f, c] of Object.entries(s.files)) writeFileSync(join(dir, f), c)

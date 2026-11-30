@@ -191,10 +191,13 @@ export function PagePanel({ hardware = true }: { hardware?: boolean }): ReactNod
           <>
             <Row title="SSID"><TextField value={p.wifi.ssid} onChange={(v) => mutate((x) => { x.wifi.ssid = v })} /></Row>
             <Row title="Пароль"><TextField value={p.wifi.password} onChange={(v) => mutate((x) => { x.wifi.password = v })} /></Row>
+            <Row title="Резервная сеть" hint="Включится, если плата не найдёт роутер. Для входа на страницу используйте имя avride и пароль резервной сети.">
+              <Check value={!!p.wifi.fallbackAp} label="Включить резервную сеть с паролем" onChange={(v) => mutate((x) => { x.wifi.fallbackAp = v || undefined })} />
+            </Row>
           </>
         )}
         <Row title="AP SSID"><TextField value={p.wifi.apSsid} onChange={(v) => mutate((x) => { x.wifi.apSsid = v })} /></Row>
-        <Row title="AP пароль"><TextField value={p.wifi.apPassword} onChange={(v) => mutate((x) => { x.wifi.apPassword = v })} /></Row>
+        <Row title={p.wifi.mode === 'ap' ? 'Пароль сети и панели' : 'Пароль панели'} hint="Имя для входа на страницу — avride. Придумайте пароль для этой платы."><TextField password value={p.wifi.apPassword} onChange={(v) => mutate((x) => { x.wifi.apPassword = v })} /></Row>
         <Row title="Имя хоста"><TextField mono value={p.wifi.hostname} onChange={(v) => mutate((x) => { x.wifi.hostname = v })} /></Row>
         <div className="wd-hint">Пароль хранится в project.json открытым текстом и попадёт в прошивку.</div>
       </div>
@@ -203,6 +206,9 @@ export function PagePanel({ hardware = true }: { hardware?: boolean }): ReactNod
         <Row title="Путь WebSocket"><TextField mono value={p.device.wsPath} onChange={(v) => mutate((x) => { x.device.wsPath = v })} /></Row>
         <Row title="Порт"><NumField value={p.device.port} min={1} max={65535} onChange={(v) => mutate((x) => { x.device.port = v ?? 80 })} /></Row>
         <Row title="Опрос, мс"><NumField value={p.device.updateMs} min={20} onChange={(v) => mutate((x) => { x.device.updateMs = v ?? 200 })} /></Row>
+        {p.device.drive && <Row title="Пауза привода, мс" hint="Оба выхода будут выключены. Укажите паузу из инструкции к приводу, минимум 500 мс.">
+          <NumField value={p.device.drive.pauseMs} min={500} max={30000} onChange={(v) => mutate((x) => { if (x.device.drive) x.device.drive.pauseMs = v ?? 1000 })} />
+        </Row>}
         {p.platform === 'esp32' && (
           <>
             <Row title="Ядро ESP32"><Select value={p.device.ledcApi} options={[{ value: 'v3', label: '3.x (ledcAttach)' }, { value: 'v2', label: '2.x (ledcSetup)' }]} onChange={(v) => mutate((x) => { x.device.ledcApi = v ?? 'v3' })} /></Row>
@@ -391,6 +397,7 @@ export function CodePanel({ kind, site, cpp, issues }: { kind: 'html' | 'css' | 
   const errs = issues.filter((i) => i.severity === 'error').length
   const code = kind === 'html' ? site.html : kind === 'css' ? site.css : kind === 'js' ? site.js : (file === 'header' ? cpp?.header : cpp?.sketch) ?? ''
   const name = kind === 'html' ? 'index.html' : kind === 'css' ? 'style.css' : kind === 'js' ? 'app.js' : file === 'header' ? 'web_generated.h' : 'web_sketch.ino'
+  const canExport = kind !== 'cpp' || cpp !== null
   const copy = (): void => {
     void navigator.clipboard?.writeText(code).then(() => {
       setCopied(true)
@@ -409,8 +416,8 @@ export function CodePanel({ kind, site, cpp, issues }: { kind: 'html' | 'css' | 
           </>
         )}
         {kind === 'cpp' && errs > 0 && <span className="wd-flag error">есть ошибки проекта — код может не собраться</span>}
-        <button className="wd-btn small" onClick={copy}>{copied ? 'Скопировано' : 'Копировать'}</button>
-        <button className="wd-btn small" onClick={() => download(name, code, 'text/plain')}>Скачать</button>
+        <button className="wd-btn small" disabled={!canExport} onClick={copy}>{copied ? 'Скопировано' : 'Копировать'}</button>
+        <button className="wd-btn small" disabled={!canExport} onClick={() => download(name, code, 'text/plain')}>Скачать</button>
       </div>
       <pre className="wd-code">{code}</pre>
     </div>

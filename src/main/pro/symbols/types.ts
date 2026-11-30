@@ -63,7 +63,7 @@ export interface SignatureDto {
 
 export interface RefMatch { path: string; line: number; col: number; text: string; len: number }
 
-export interface RenameFile { path: string; count: number; matches: RefMatch[]; newText: string }
+export interface RenameFile { path: string; count: number; matches: RefMatch[]; previous: string; previousDisk: string; newText: string }
 export type RenamePlan =
   | { ok: true; name: string; newName: string; kind: SymKind; files: RenameFile[]; warning?: string }
   | { ok: false; error: string }

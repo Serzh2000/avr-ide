@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { archMatches, coreOfFqbn, exampleLabel, freeName, parseArchitectures, pickMainIno, projectNameFromExample, targetFileName } from './core'
+import { archMatches, coreOfFqbn, exampleLabel, freeName, parseArchitectures, pickMainIno, projectNameFromExample, targetFileName, uniqueTargetNames } from './core'
 
 test('архитектуры библиотеки и совместимость с платой', () => {
   assert.deepEqual(parseArchitectures('avr, esp32'), ['avr', 'esp32'])
@@ -35,4 +35,11 @@ test('главный .ino и переименование при копиров�
   assert.equal(targetFileName('blink.ino', 'blink.ino', 'MyBlink'), 'MyBlink.ino')
   assert.equal(targetFileName('config.h', 'blink.ino', 'MyBlink'), 'config.h')
   assert.equal(targetFileName('a.ino', null, 'N'), 'a.ino')
+})
+
+test('проверка конечных имён предупреждает потерю вкладки скетча', () => {
+  assert.equal(uniqueTargetNames(['Demo.ino', 'Sensor.ino'], 'Demo.ino', 'Sensor', false), false)
+  assert.equal(uniqueTargetNames(['Demo.ino', 'sensor.ino'], 'Demo.ino', 'Sensor', true), false)
+  assert.equal(uniqueTargetNames(['Demo.ino', 'sensor.ino'], 'Demo.ino', 'Sensor', false), true)
+  assert.equal(uniqueTargetNames(['Demo.ino', 'Sensor.ino'], 'Demo.ino', 'Copy', true), true)
 })

@@ -45,15 +45,28 @@ export const sameUrl = (a: string, b: string): boolean => urlKey(a) === urlKey(b
 type Obj = Record<string, unknown>
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v)
 
-/** Сравнение версий вида 1.2.3 / 1.0.0-rc1 (числа по частям, без сложной семантики semver). */
+/** Сравнение версий ядер с учётом предварительных выпусков. */
 export function compareVersions(a: string, b: string): number {
-  const pa = a.split(/[.\-+]/).map((x) => parseInt(x, 10) || 0)
-  const pb = b.split(/[.\-+]/).map((x) => parseInt(x, 10) || 0)
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0)
-    if (d) return d
+  const parts = (v: string): [number[], string[]] => {
+    const [base, ...pre] = v.split('+', 1)[0].split('-')
+    return [base.split('.').map((n) => Number(n) || 0), pre.join('-').split('.').filter(Boolean)]
   }
-  return 0
+  const [av, ap] = parts(a)
+  const [bv, bp] = parts(b)
+  for (let i = 0; i < Math.max(av.length, bv.length); i++) {
+    const diff = (av[i] ?? 0) - (bv[i] ?? 0)
+    if (diff) return diff
+  }
+  if (!ap.length || !bp.length) return Number(!ap.length) - Number(!bp.length)
+  for (let i = 0; i < Math.min(ap.length, bp.length); i++) {
+    if (ap[i] === bp[i]) continue
+    const an = /^\d+$/.test(ap[i])
+    const bn = /^\d+$/.test(bp[i])
+    if (an && bn) return Number(ap[i]) - Number(bp[i])
+    if (an !== bn) return an ? -1 : 1
+    return ap[i] < bp[i] ? -1 : 1
+  }
+  return ap.length - bp.length
 }
 
 /** Разбирает package_index.json. Бросает Error с понятным текстом, если это не индекс плат. */
@@ -82,6 +95,66 @@ export function parsePackageIndex(json: unknown): IndexSummary {
     return { id, name: e.name, latest, releases: e.versions.length, boards }
   })
   return { platforms, maintainers: [...maint] }
+}
+
+interface CoreRelease { version: string; archive: string | null; tools: string[] | null }
+
+export function indexReleases(index: unknown, coreId: string): CoreRelease[] {
+  if (!isObj(index) || !Array.isArray(index.packages)) throw new Error('Не удалось прочитать индекс плат.')
+  const releases: CoreRelease[] = []
+  for (const pkg of index.packages) {
+    if (!isObj(pkg) || !Array.isArray(pkg.platforms)) continue
+    for (const platform of pkg.platforms) {
+      if (!isObj(platform) || `${pkg.name}:${platform.architecture}` !== coreId ||
+          typeof platform.version !== 'string' || !/^[0-9A-Za-z][0-9A-Za-z._+-]{0,60}$/.test(platform.version)) continue
+      const { url, archiveFileName, checksum, size } = platform
+      const archive = typeof url === 'string' && /^https?:\/\//i.test(url) &&
+        typeof archiveFileName === 'string' && typeof checksum === 'string' && /^SHA-256:[a-f0-9]{64}$/i.test(checksum) &&
+        /^[1-9]\d*$/.test(String(size)) ? JSON.stringify([url, archiveFileName, checksum.toLowerCase(), String(size)]) : null
+      const rawTools = platform.toolsDependencies ?? []
+      const tools = Array.isArray(rawTools) && rawTools.every((tool) => isObj(tool) &&
+        [tool.packager, tool.name, tool.version].every((field) => typeof field === 'string' && /^[A-Za-z0-9_.+-]+$/.test(field)))
+        ? rawTools.map((tool) => JSON.stringify([tool.packager, tool.name, tool.version])).sort() : null
+      releases.push({ version: platform.version, archive, tools })
+    }
+  }
+  return releases
+}
+
+export function coreVersionFromSource(coreId: string, selected: unknown, indexes: unknown[]): string {
+  const releases = indexReleases(selected, coreId).sort((a, b) => compareVersions(b.version, a.version))
+  const chosen = releases[0]
+  if (!chosen) throw new Error('В этом источнике ядра больше нет. Обновите список плат.')
+  const sameVersion = [selected, ...indexes].flatMap((index) => indexReleases(index, coreId).filter((release) => release.version === chosen.version))
+  if (!chosen.archive || sameVersion.some((release) => release.archive !== chosen.archive)) {
+    throw new Error('В подключённых источниках разные архивы этого выпуска. Установка остановлена.')
+  }
+  const toolError = (): Error => new Error('В подключённых источниках разные инструменты этого выпуска. Установка остановлена.')
+  if (!chosen.tools || sameVersion.some((release) => JSON.stringify(release.tools) !== JSON.stringify(chosen.tools))) throw toolError()
+  const host = process.platform === 'win32' ? /(?:mingw|windows|msvc)/i
+    : process.platform === 'darwin' ? /(?:darwin|apple)/i : /(?:linux|gnu)/i
+  for (const dependency of chosen.tools) {
+    const [packager, name, version] = JSON.parse(dependency) as string[]
+    const descriptions = new Set<string>()
+    for (const index of [selected, ...indexes]) {
+      if (!isObj(index) || !Array.isArray(index.packages)) continue
+      for (const pkg of index.packages) {
+        if (!isObj(pkg) || pkg.name !== packager || !Array.isArray(pkg.tools)) continue
+        for (const tool of pkg.tools) {
+          if (!isObj(tool) || tool.name !== name || tool.version !== version) continue
+          if (!Array.isArray(tool.systems)) throw toolError()
+          const systems = tool.systems.filter((system) => isObj(system) && typeof system.host === 'string' && host.test(system.host))
+          if (!systems.length || systems.some((system) => typeof system.url !== 'string' || !/^https?:\/\//i.test(system.url) ||
+              typeof system.archiveFileName !== 'string' || typeof system.checksum !== 'string' ||
+              !/^SHA-256:[a-f0-9]{64}$/i.test(system.checksum) || !/^[1-9]\d*$/.test(String(system.size)))) throw toolError()
+          descriptions.add(JSON.stringify(systems.map((system) =>
+            JSON.stringify([system.host, system.url, system.archiveFileName, system.checksum.toLowerCase(), String(system.size)])).sort()))
+        }
+      }
+    }
+    if (descriptions.size !== 1) throw toolError()
+  }
+  return chosen.version
 }
 
 // ---------- Список адресов (board_manager.additional_urls) ----------
@@ -157,17 +230,21 @@ export function buildSourceViews(catalog: readonly CatalogSource[], custom: read
 
 interface RawCore { id: string; name: string; latest?: string; installed?: string }
 
-/**
- * Раскладывает найденные ядра по источникам. Источник определяется по id ядра: сначала по каталогу, затем по
- * своим проверенным адресам; arduino:* — встроенный индекс Arduino; остальное — «Прочие».
- */
-export function groupCores(found: readonly RawCore[], catalog: readonly CatalogSource[], custom: readonly CustomSource[]): CoreGroup[] {
-  const owner = new Map<string, { sourceId: string; title: string; url?: string }>()
-  for (const s of catalog) for (const c of s.cores) if (!owner.has(c.id)) owner.set(c.id, { sourceId: s.id, title: s.name, url: s.url })
-  for (const cs of custom) for (const p of cs.platforms) if (!owner.has(p.id)) owner.set(p.id, { sourceId: 'custom:' + urlKey(cs.url), title: cs.name, url: cs.url })
+export interface CoreIndexSource {
+  sourceId: string
+  title: string
+  url?: string
+  versions: ReadonlyMap<string, ReadonlySet<string>> | null
+}
+
+/** Определяем источник по точному выпуску из подключённых индексов. */
+export function groupCores(found: readonly RawCore[], indexes: readonly CoreIndexSource[]): CoreGroup[] {
   const groups = new Map<string, CoreGroup>()
   for (const f of found) {
-    const o = owner.get(f.id) ?? (f.id.startsWith('arduino:') ? { sourceId: '_arduino', title: 'Arduino (встроенный источник)', url: undefined } : { sourceId: '_unknown', title: 'Прочие источники', url: undefined })
+    const version = f.latest ?? f.installed
+    const matches = version ? indexes.filter((i) => i.versions?.get(f.id)?.has(version)) : []
+    const o = matches.length === 1 && indexes.every((i) => i.versions !== null)
+      ? matches[0] : { sourceId: '_unknown', title: 'Источник не определён', url: undefined }
     const g = groups.get(o.sourceId) ?? { sourceId: o.sourceId, title: o.title, url: o.url, cores: [] }
     g.cores.push({ id: f.id, name: f.name, latest: f.latest, installed: f.installed })
     groups.set(o.sourceId, g)

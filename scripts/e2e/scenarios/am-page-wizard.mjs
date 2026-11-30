@@ -44,6 +44,8 @@ export default {
     await page.click('[data-testid=wz-wifi-sta]')
     await page.waitFor(`/Введите имя домашней сети/.test(document.querySelector('[data-testid=wz-page-wifi]')?.innerText ?? '')`, { what: 'подсказка про имя домашней сети' })
     await page.click('[data-testid=wz-wifi-ap]')
+    await page.waitFor(`/отдельный пароль/.test(document.querySelector('[data-testid=wz-page-wifi]')?.innerText ?? '')`, { what: 'для панели нужен отдельный пароль' })
+    await page.fill('[data-testid=wz-panel-password]', 'Project-Wiz1-2026')
     await shot('4-wifi')
 
     // Шаг 5: оформление с превью

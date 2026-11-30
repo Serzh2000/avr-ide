@@ -1,6 +1,7 @@
 // Пакеты ядер («комплект»): список найденных пакетов и установка из пакета без интернета.
 import { create } from 'zustand'
 import type { PackInfo, PacksState } from '../../../main/cores/types'
+import { confirmDialog } from '../shell/dialogs'
 import { useBuild } from './useBuild'
 import { useSetup } from './setup'
 
@@ -31,7 +32,7 @@ export const fmtBytes = (n: number): string => (n >= GB ? (n / GB).toFixed(1).re
 
 /** Пакет, из которого можно поставить ядро (новое или обновить до версии комплекта). */
 export const packFor = (packs: PackInfo[] | undefined, core: string): PackInfo | undefined =>
-  packs?.find((p) => p.coreId === core && (p.status === 'ready' || p.status === 'upgrade'))
+  packs?.find((p) => p.origin === 'bundled' && p.coreId === core && (p.status === 'ready' || p.status === 'upgrade'))
 
 /** Честная оценка времени: распаковка ESP32 (≈ 5 ГБ) идёт заметно дольше, чем AVR. */
 export const packTime = (p: PackInfo): string => (p.bytes > 500 * 1048576 ? 'обычно 5–15 минут' : 'обычно меньше минуты')
@@ -43,6 +44,15 @@ export const packTime = (p: PackInfo): string => (p.bytes > 500 * 1048576 ? 'о�
 export async function installPacks(list: PackInfo[]): Promise<boolean> {
   const b = useBuild.getState()
   if (b.busy || useSetup.getState().running || list.length === 0) return false
+  const external = list.filter((p) => p.origin === 'external')
+  if (external.length) {
+    const answer = await confirmDialog({
+      title: 'Установить внешний комплект?',
+      message: external.map((p) => `${p.title} ${p.version}\nПапка: ${p.where}\nАдрес из комплекта: ${p.indexUrl ?? 'не указан'}\nИздатель не подтверждён.`).join('\n\n'),
+      buttons: [{ id: 'install', label: 'Установить', kind: 'primary' }, { id: 'cancel', label: 'Отмена' }]
+    })
+    if (answer !== 'install' || useBuild.getState().busy || useSetup.getState().running) return false
+  }
   const steps = list.map((p) => ({ id: p.coreId, label: `Установка ${p.title} ${p.version} из комплекта`, status: 'wait' as 'wait' | 'run' | 'ok' | 'fail' }))
   const patch = (i: number, status: 'run' | 'ok' | 'fail'): void => useSetup.setState((st) => ({ steps: st.steps.map((x, j) => (j === i ? { ...x, status } : x)) }))
   useSetup.setState({ running: true, steps, error: null })
@@ -51,7 +61,7 @@ export async function installPacks(list: PackInfo[]): Promise<boolean> {
     const p = list[i]
     patch(i, 'run')
     useCores.setState({ installing: p.key })
-    const d = await useBuild.getState().run(window.api.cores.installPack(p.key), 'core-install', steps[i].label)
+    const d = await useBuild.getState().run(() => window.api.cores.installPack(p.key), 'core-install', steps[i].label)
     if (!d || d.code !== 0) {
       patch(i, 'fail')
       useSetup.setState({ error: d?.cancelled ? 'Установка отменена.' : 'Не удалось установить ядро из комплекта. Подробности — во вкладке «Вывод».' })

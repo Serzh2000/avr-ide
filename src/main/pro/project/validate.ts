@@ -1,3 +1,4 @@
+import { knownTarget } from '../openocd/args'
 // Проверка avride.project.json: возвращает нормализованный проект либо список понятных ошибок (по-русски, с путём к полю).
 import { CORE_KINDS, DEBUG_LEVELS, FLOAT_ABIS, FPU_KINDS, OPTIMIZATIONS, PROGRAMMER_KINDS, SCHEMA_VERSION } from './types'
 import type { BuildConfiguration, Issue, MemoryRegion, NamedMemoryRegion, ProProject, ProTarget } from './types'
@@ -19,13 +20,13 @@ const CONFIG_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/
 // потому что в этих группах есть и ключи выбора инструментов, файлов и расширений.
 export function isSafeExtraFlag(flag: string): boolean {
   if (/[\x00-\x1f\x7f]/.test(flag)) return false
-  return /^-(?:O[0-3sgz]?|g(?:[0-3]|gdb[0-3]?|dwarf(?:-[2-5])?)?|std=(?:c|gnu)(?:89|90|99|11|17|18|23|2x|\+\+(?:98|03|11|14|17|20|23|2[ab]))|l(?:m|nosys))$/.test(flag)
+  return /^-(?:O[0-3sgz]?|g(?:[0-3]|gdb[0-3]?|dwarf(?:-[2-5])?)?|std=(?:c|gnu)(?:89|90|99|11|17|18|23|2x|\+\+(?:98|03|11|14|17|20|23|2[ab]))|l(?:m|nosys)|static|pedantic(?:-errors)?)$/.test(flag)
     || /^-D[A-Za-z_]\w*(?:=.*)?$/.test(flag)
     || /^-U[A-Za-z_]\w*$/.test(flag)
     || /^-W(?![alp],)[A-Za-z][\w-]*(?:=[\w+-]+)?$/.test(flag)
     || /^-Wl,--(?:cref|gc-sections|no-gc-sections|print-memory-usage|no-warn-rwx-segments)$/.test(flag)
     || /^-Wl,-u,[A-Za-z_]\w*$/.test(flag)
-    || /^-f(?:no-)?(?:function-sections|data-sections|exceptions|rtti|threadsafe-statics|strict-aliasing|short-enums|short-wchar|common|fast-math|finite-math-only|unroll-loops|omit-frame-pointer|signed-char|unsigned-char|wrapv|stack-protector(?:-strong|-all)?|lto)$/.test(flag)
+    || /^-f(?:no-)?(?:function-sections|data-sections|exceptions|rtti|threadsafe-statics|strict-aliasing|short-enums|short-wchar|common|fast-math|finite-math-only|unroll-loops|omit-frame-pointer|signed-char|unsigned-char|wrapv|stack-protector(?:-strong|-all)?|lto|stack-usage|freestanding|builtin|verbose-asm|strict-overflow)$/.test(flag)
     || /^-m(?:thumb|arm|(?:no-)?unaligned-access|(?:cpu|arch|tune|fpu|float-abi)=[A-Za-z0-9_+.-]+)$/.test(flag)
 }
 
@@ -165,11 +166,6 @@ function config(c: Ctx, v: unknown, p: string): BuildConfiguration | undefined {
   const debugLevel = oneOf(c, v['debugLevel'], DEBUG_LEVELS, `${p}.debugLevel`)
   const defines = strList(c, v, 'defines', p, DEFINE)
   const extraFlags = strList(c, v, 'extraFlags', p)
-  if (Array.isArray(v['extraFlags'])) v['extraFlags'].forEach((flag, i) => {
-    if (typeof flag === 'string' && flag.trim() && !isSafeExtraFlag(flag)) {
-      c.err(`${p}.extraFlags[${i}]`, `Ключ «${flag}» не разрешён. Уберите его из дополнительных ключей GCC.`)
-    }
-  })
   return optimization && debugLevel ? { optimization, debugLevel, defines, extraFlags } : undefined
 }
 
@@ -221,6 +217,7 @@ export function validateProject(raw: unknown): ValidationResult {
     if (pr['interface'] === undefined) c.warn('programmer.interface', 'Интерфейс не задан — используется «swd».')
     else if (pr['interface'] !== 'swd') c.err('programmer.interface', 'Поддерживается только «swd».')
     const openocdTarget = optStr(c, pr, 'openocdTarget', 'programmer', /^[A-Za-z0-9_./-]+$/)
+    if (openocdTarget && !knownTarget(openocdTarget)) c.err('programmer.openocdTarget', 'Выберите штатную цель OpenOCD для STM32.')
     if (kind && (pr['interface'] === 'swd' || pr['interface'] === undefined)) programmer = { kind, interface: 'swd', ...(openocdTarget ? { openocdTarget } : {}) }
   }
 

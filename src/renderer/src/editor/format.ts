@@ -13,8 +13,8 @@ interface Frame {
 
 export function formatCode(text: string, opts: FormatOptions = {}): string {
   const indent = opts.indent ?? '  '
-  const eol = text.includes('\r\n') ? '\r\n' : '\n'
-  const src = text.split(/\r?\n/)
+  const parts = text.split(/(\r?\n)/)
+  const src = parts.filter((_, i) => i % 2 === 0)
   const scanned = scan(text)
   const maskedLines = scanned.masked.split(/\r?\n/)
   const commentLines = scanned.commentContinuationLines
@@ -29,24 +29,25 @@ export function formatCode(text: string, opts: FormatOptions = {}): string {
   for (let li = 0; li < src.length; li++) {
     const raw = src[li]
     const m = maskedLines[li] ?? ''
+    const preserveRaw = scanned.rawLiteralLines.has(li)
     const trimmedRaw = raw.trim()
 
     // внутри многострочного комментария содержимое не трогаем, только хвостовые пробелы
-    if (commentLines.has(li)) {
+    if (!preserveRaw && commentLines.has(li)) {
       out.push(raw.replace(/[ 	]+$/, ''))
       continue
     }
 
-    if (continuation) {
+    if (!preserveRaw && continuation) {
       continuation = /\\\s*$/.test(raw)
       out.push(raw.replace(/[ \t]+$/, ''))
       continue
     }
-    if (trimmedRaw === '') {
+    if (!preserveRaw && trimmedRaw === '') {
       out.push('')
       continue
     }
-    if (/^#/.test(trimmedRaw)) {
+    if (!preserveRaw && /^#/.test(trimmedRaw)) {
       continuation = /\\\s*$/.test(raw)
       out.push(trimmedRaw)
       continue
@@ -72,7 +73,7 @@ export function formatCode(text: string, opts: FormatOptions = {}): string {
     if (parenDepth > 0 && !/^\)/.test(code)) level += 1
     if (pendingControl > 0 && !/^\{/.test(code) && leadBraces === 0) level += pendingControl
 
-    out.push(indent.repeat(level) + trimmedRaw.replace(/[ \t]+$/, ''))
+    out.push(preserveRaw ? raw : indent.repeat(level) + trimmedRaw)
 
     // обновляем состояние по символам строки
     if (/\bswitch\b/.test(code)) pendingSwitch = true
@@ -101,5 +102,5 @@ export function formatCode(text: string, opts: FormatOptions = {}): string {
       }
     }
   }
-  return out.join(eol)
+  return out.map((line, i) => line + (parts[i * 2 + 1] ?? '')).join('')
 }

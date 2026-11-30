@@ -53,7 +53,7 @@ export async function connectSource(t: ConnectTarget, installCore?: string, opts
   }
   if (opts.openOutput !== false) useUi.getState().showBottom('output')
   const d = await useBuild.getState().run(
-    window.api.boardsources.connect(t.url, true, !t.https, installCore),
+    () => window.api.boardsources.connect(t.url, true, !t.https, installCore),
     'index-update',
     installCore ? `Подключение «${t.name}» и установка ${installCore}` : `Подключение «${t.name}»`
   )
@@ -72,7 +72,7 @@ export async function disconnectSource(t: { name: string; url: string }): Promis
   })
   if (a !== 'ok') return false
   useUi.getState().showBottom('output')
-  const d = await useBuild.getState().run(window.api.boardsources.disconnect(t.url), 'config', `Отключение «${t.name}»`)
+  const d = await useBuild.getState().run(() => window.api.boardsources.disconnect(t.url), 'config', `Отключение «${t.name}»`)
   await useSources.getState().refresh()
   return !!d && d.code === 0
 }

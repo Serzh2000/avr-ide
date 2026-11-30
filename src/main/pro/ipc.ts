@@ -1,10 +1,11 @@
 // IPC Pro-режима: чтение/создание проекта avride.project.json, сводка провайдеров, запуск действий (сборка, прошивка, отладка).
 // Пока реальных провайдеров нет, действия возвращают понятную ошибку «ещё не реализовано» (см. stubs.ts).
+import { createHash } from 'node:crypto'
 import { app, ipcMain } from 'electron'
 import { mkdir, readFile, stat, writeFile } from 'fs/promises'
 import { dirname, join } from 'path'
 import { validateSketchName } from '../files/naming'
-import { UserError, guard, needRoot, openedProject, openRoot, parentAllowed } from '../files/ipc'
+import { UserError, beginOpenProject, guard, needRoot, openedProject, openRoot, parentAllowed } from '../files/ipc'
 import type { CliResult } from '../cli/types'
 import type { ProjectContext, ProviderStatus } from './interfaces'
 import { presetByChip } from './project/presets'
@@ -28,7 +29,7 @@ import { registerSymbolsIpc } from './symbols/service'
 
 export type ProReadResult =
   | { found: false }
-  | { found: true; ok: true; project: ProProject; warnings: Issue[]; migratedFrom: number | null }
+  | { found: true; ok: true; project: ProProject; manifestHash: string; warnings: Issue[]; migratedFrom: number | null }
   | { found: true; ok: false; error: string; issues: Issue[] }
 
 export type ProActionKind = 'build' | 'clean' | 'flash' | 'debug'
@@ -42,9 +43,10 @@ async function readProject(root: string): Promise<ProReadResult> {
   const s = await stat(file).catch(() => null)
   if (!s?.isFile()) return { found: false }
   if (s.size > 1024 * 1024) return { found: true, ok: false, error: 'Файл проекта слишком большой.', issues: [] }
-  const r = parseProjectText(await readFile(file, 'utf8'))
+  const bytes = await readFile(file)
+  const r = parseProjectText(bytes.toString('utf8'))
   return r.ok
-    ? { found: true, ok: true, project: r.project, warnings: r.warnings, migratedFrom: r.migratedFrom }
+    ? { found: true, ok: true, project: r.project, manifestHash: createHash('sha256').update(bytes).digest('hex'), warnings: r.warnings, migratedFrom: r.migratedFrom }
     : { found: true, ok: false, error: `${PROJECT_FILE}: ${formatIssues(r.errors)}`, issues: r.errors }
 }
 
@@ -92,6 +94,7 @@ export function registerProIpc(): void {
   /** Мастер создаёт проект и возвращает сведения об открытой папке. */
   ipcMain.handle('pro:create', (_e, name: unknown, parent: unknown, chip: unknown, template: unknown) =>
     guard(async () => {
+      const request = beginOpenProject()
       if (typeof name !== 'string') throw new UserError('Введите имя проекта.')
       const bad = validateSketchName(name)
       if (bad) throw new UserError(bad)
@@ -120,7 +123,7 @@ export function registerProIpc(): void {
           needsSupport = st.known && !st.installed && !st.cached
         }
       } catch { needsSupport = true }
-      return { project: await openRoot(dir), mainFile: join(dir, ...MAIN_FILE.split('/')), needsSupport }
+      return { project: await openRoot(dir, request), mainFile: join(dir, ...MAIN_FILE.split('/')), needsSupport }
     })
   )
 

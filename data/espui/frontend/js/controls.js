@@ -1095,6 +1095,10 @@ var addToHTML = function (data) {
         var parent = $("#id" + data.parentControl);
         parent.append(elementHTML(data));
     }
+    if (data.type == UI_TEXT_INPUT) {
+        var input = document.getElementById('text' + data.id);
+        if (input) input.value = data.value == null ? '' : data.value;
+    }
 }
 
 // Input fields sit on coloured cards with white text, so they need an explicit
@@ -1157,7 +1161,7 @@ var elementHTML = function (data) {
                 "' type='number' value='" + data.value + "' onchange='numberchange(" + id + ")' />";
         case UI_TEXT_INPUT:
             return "<input " + inputType + "style='" + inputStyle(data) + "' id='text" + id +
-                "' value='" + data.value + "' onchange='textchange(" + id + ")' />";
+                "' onchange='textchange(" + id + ")' />";
         case UI_SELECT:
             return "<select style='" + inputStyle(data) + "' id='select" + id +
                 "' onchange='selectchange(" + id + ")' />";

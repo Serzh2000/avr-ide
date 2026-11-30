@@ -1,9 +1,14 @@
 // Поиск и замена по текстовым файлам открытого проекта. Пути в запись попадают только из ответа поиска и проверяются inside().
+/// <reference types="electron-vite/node" />
+import searchWorker from './search-worker?modulePath'
+import { startSearchTask } from './search-task'
 import { ipcMain } from 'electron'
-import { readdir, readFile, stat, writeFile } from 'fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { checkedPath, decodeUtf8, writeAtomic } from './safe-file'
+import { readdir, readFile, stat } from 'fs/promises'
 import { join, relative } from 'path'
-import { guard, inside, needRoot, UserError } from './ipc'
-import { buildMatcher, findInText, hasBinaryExt, looksBinary, replaceInText, skipEntry } from './searchcore'
+import { guard, inside, openedProject, UserError } from './ipc'
+import { buildMatcher, hasBinaryExt, looksBinary, skipEntry } from './searchcore'
 import type { LineMatch, SearchOptions } from './searchcore'
 
 const MAX_FILE = 1024 * 1024
@@ -19,6 +24,8 @@ export interface SearchResponse {
   files: SearchFile[]
   total: number
   scanned: number
+  preview: string
+  encodingSkipped: number
   /** Поиск остановлен по лимиту (совпадений, файлов или времени) */
   truncated: boolean
 }
@@ -44,46 +51,66 @@ async function* walk(dir: string, depth: number, state: { n: number }): AsyncGen
   }
 }
 
-async function readText(p: string): Promise<string | null> {
+const hash = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex")
+const previews = new Map<string, { revision: number; query: unknown; options: string; files: Map<string, { hash: string; matches: LineMatch[] }> }>()
+
+async function readText(p: string): Promise<Buffer | null> {
   const s = await stat(p)
   if (!s.isFile() || s.size > MAX_FILE) return null
   const buf = await readFile(p)
   if (looksBinary(buf)) return null
-  return buf.toString('utf8').replace(/^﻿/, '')
+  return buf
 }
 
 export function registerSearchIpc(): void {
   ipcMain.handle('search:run', (_e, query: unknown, o: unknown) =>
     guard(async (): Promise<SearchResponse> => {
-      const root = needRoot()
+      const { root, revision, identity } = openedProject()
+      const op = opts(o)
       const m = buildMatcher(query as string, opts(o))
       if (!m.ok) throw new UserError(m.error)
       const deadline = Date.now() + MAX_MS
-      const out: SearchResponse = { files: [], total: 0, scanned: 0, truncated: false }
+      const out: SearchResponse = { files: [], total: 0, scanned: 0, truncated: false, preview: randomUUID(), encodingSkipped: 0 }
+      const shown = new Map<string, { hash: string; matches: LineMatch[] }>()
       const state = { n: 0 }
-      for await (const p of walk(root, 0, state)) {
-        if (Date.now() > deadline) { out.truncated = true; break }
-        let text: string | null
-        try { text = await readText(p) } catch { continue }
-        if (text === null) continue
-        out.scanned++
-        const r = findInText(text, m.re, Math.min(MAX_PER_FILE, MAX_MATCHES - out.total), deadline)
-        if (r.truncated) out.truncated = true
-        if (r.matches.length) {
-          out.files.push({ path: p, rel: relative(root, p).replace(/\\/g, '/'), matches: r.matches })
-          out.total += r.matches.length
+      const task = startSearchTask(searchWorker, deadline)
+      try {
+        for await (const p of walk(root, 0, state)) {
+          if (Date.now() > deadline) { out.truncated = true; break }
+          if (revision !== openedProject().revision) throw new UserError('Проект изменился. Повторите поиск.')
+          let bytes: Buffer | null
+          try { bytes = await readText(await checkedPath(root, p, identity)) } catch { continue }
+          if (bytes === null) continue
+          let text: string
+          try { text = decodeUtf8(bytes).replace(/^\uFEFF/, '') } catch { out.encodingSkipped++; continue }
+          out.scanned++
+          const r = await task.run({ text, re: m.re, limit: Math.min(MAX_PER_FILE, MAX_MATCHES - out.total), deadline, regex: op.regex })
+          if (!r) { out.truncated = true; break }
+          if (r.truncated) out.truncated = true
+          if (r.matches.length) {
+            out.files.push({ path: p, rel: relative(root, p).replace(/\\/g, '/'), matches: r.matches })
+            shown.set(p, { hash: hash(bytes), matches: r.matches })
+            out.total += r.matches.length
+          }
+          if (out.total >= MAX_MATCHES) { out.truncated = true; break }
         }
-        if (out.total >= MAX_MATCHES) { out.truncated = true; break }
-      }
+      } finally { task.close() }
+
       if (state.n >= MAX_FILES) out.truncated = true
+      previews.set(out.preview, { revision, query, options: JSON.stringify(op), files: shown })
+      while (previews.size > 4) previews.delete(previews.keys().next().value!)
       return out
     })
   )
 
-  /** Замена в перечисленных файлах (пути из результатов поиска). Файл, изменившийся с момента поиска, тоже обрабатывается заново по диску. */
-  ipcMain.handle('search:replace', (_e, query: unknown, o: unknown, replacement: unknown, paths: unknown) =>
+  /** Замена только в подтверждённых диапазонах предпросмотра. */
+  ipcMain.handle('search:replace', (_e, query: unknown, o: unknown, replacement: unknown, paths: unknown, id: unknown) =>
     guard(async (): Promise<ReplaceResponse> => {
-      needRoot()
+      const { root, revision, identity } = openedProject()
+      const shown = typeof id === 'string' ? previews.get(id) : undefined
+      if (!shown || shown.revision !== revision || shown.query !== query || shown.options !== JSON.stringify(opts(o))) {
+        throw new UserError("Результаты поиска устарели. Повторите поиск.")
+      }
       if (typeof replacement !== 'string' || replacement.length > 2000) throw new UserError('Слишком длинный текст замены.')
       if (!Array.isArray(paths) || !paths.length) throw new UserError('Нет файлов для замены.')
       if (paths.length > MAX_REPLACE_FILES) throw new UserError('Слишком много файлов за один раз.')
@@ -92,20 +119,37 @@ export function registerSearchIpc(): void {
       if (!m.ok) throw new UserError(m.error)
       const res: ReplaceResponse = { replaced: 0, files: 0, skipped: [] }
       const deadline = Date.now() + MAX_MS * 2
-      for (const raw of paths) {
-        if (Date.now() > deadline) { res.skipped.push('Остановлено по времени'); break }
-        let p: string
-        try { p = await inside(raw) } catch { res.skipped.push(String(raw)); continue }
-        try {
-          const text = await readText(p)
-          if (text === null) { res.skipped.push(p); continue }
-          const r = replaceInText(text, m.re, replacement, op.regex)
-          if (r.count === 0) continue
-          await writeFile(p, r.text, 'utf8')
-          res.replaced += r.count
-          res.files++
-        } catch { res.skipped.push(p) }
-      }
+      const task = startSearchTask(searchWorker, deadline)
+      try {
+        const replaceFile = async (raw: unknown): Promise<void> => {
+          let p: string
+          try { p = await inside(raw) } catch { res.skipped.push(String(raw)); return }
+          try {
+            const expected = shown.files.get(p)
+            const target = await checkedPath(root, p, identity)
+            const bytes = await readText(target)
+            if (!expected || !bytes || hash(bytes) !== expected.hash) { res.skipped.push(p); return }
+            const text = decodeUtf8(bytes)
+            const bom = text.startsWith('\uFEFF') ? '\uFEFF' : ''
+            const r = await task.run({ text: text.slice(bom.length), re: m.re, replacement, regex: op.regex, matches: expected.matches })
+            if (!r) { res.skipped.push(p); return }
+            if (r.count === 0) return
+            await writeAtomic(target, bom + r.text, async () => {
+              if (openedProject().revision !== revision || await checkedPath(root, p, identity) !== target ||
+                  !(await readFile(target)).equals(bytes)) throw new UserError('Файл изменился. Повторите поиск.')
+            })
+            res.replaced += r.count
+            res.files++
+          } catch { res.skipped.push(p) }
+        }
+        // Сохраняем разные файлы параллельно небольшими группами. Проверка версии у каждого своя.
+        const files = [...new Set(paths)]
+        for (let i = 0; i < files.length; i += 4) {
+          if (Date.now() > deadline) { res.skipped.push('Остановлено по времени'); break }
+          await Promise.all(files.slice(i, i + 4).map(replaceFile))
+        }
+      } finally { task.close() }
+
       return res
     })
   )

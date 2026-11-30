@@ -25,10 +25,11 @@ test('nextStep: ошибки, правки после сборки, занято
 })
 
 test('загрузка: обязательный порт, отключённый порт и несовпадение найденной платы', () => {
-  const ports = [{ address: 'COM3', label: 'COM3', protocol: 'serial', boards: [{ name: 'Uno', fqbn: 'arduino:avr:uno' }] }]
+  const ports = [{ address: 'COM3', label: 'COM3', protocol: 'serial', identification: 'fresh' as const, boards: [{ name: 'Uno', fqbn: 'arduino:avr:uno' }] }]
   assert.equal(uploadPortIssue('arduino:avr:uno', 'required', '', ports), 'missing')
   assert.equal(uploadPortIssue('arduino:avr:uno', 'required', 'com3', ports), null)
   assert.equal(uploadPortIssue('arduino:avr:nano', 'required', 'COM3', ports), 'mismatch')
+  assert.equal(uploadPortIssue('arduino:avr:nano', 'required', 'COM3', [{ ...ports[0], identification: 'stale' }]), null)
   assert.equal(uploadPortIssue('esp32:esp32:esp32', 'required', 'COM4', ports), 'disconnected')
   assert.equal(uploadPortIssue('rp2040:rp2040:rpipico2w', 'optional', '', ports), null)
   assert.equal(uploadPortIssue('rp2040:rp2040:rpipico2w', 'optional', 'COM4', ports), 'disconnected')
@@ -59,4 +60,13 @@ test('explainFailure: заголовок, ядро, порт, память', () 
   assert.equal(explainFailure([], 'region `iram0_0_seg\' overflowed')?.action, 'output')
   assert.equal(explainFailure(["'foo' was not declared in this scope"], '')?.action, 'libs')
   assert.equal(explainFailure(['что-то непонятное'], ''), null)
+})
+
+test('последовательный псевдоним и модель STM32 учитываются вместе', () => {
+  const alias = '/dev/serial/by-id/usb-board-if00'
+  const fqbn = 'STMicroelectronics:stm32:GenF4:pnum=BLACKPILL_F401CC'
+  const ports = [{ address: '/dev/ttyACM0', aliases: [alias], label: 'UART', protocol: 'serial',
+    identification: 'fresh' as const, boards: [{ name: 'F401', fqbn }] }]
+  assert.equal(uploadPortIssue(fqbn, 'required', alias, ports), null)
+  assert.equal(uploadPortIssue(fqbn.replace('401CC', '411CE'), 'required', alias, ports), 'mismatch')
 })

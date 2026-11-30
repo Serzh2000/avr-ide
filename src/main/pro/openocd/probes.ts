@@ -95,7 +95,7 @@ export function parsePnp(json: string): Probe[] {
       }
     }
     if (parents.length) for (const p of parents) probes.push(make(p.rec, /&/.test(p.inst) ? undefined : p.inst.toUpperCase()))
-    else if (kind === 'cmsis-dap') probes.push(make(null, undefined)) // HID-интерфейс без родителя в выборке
+    else if (kind === 'cmsis-dap') for (const _ of kids) probes.push(make(null, undefined)) // HID-интерфейс без родителя в выборке
   }
   return probes
 }
@@ -117,3 +117,9 @@ export function listUsbProbes(): Promise<Probe[]> {
   })
 }
 export const listStLinks = listUsbProbes
+
+/** Подключённый адаптер должен соответствовать типу и выбору в проекте. */
+export function selectProbe(probes: readonly Probe[], kind: ProgrammerKind, id?: string): Probe | null {
+  const candidates = probes.filter((probe) => probe.kind === kind && (!id || id === probe.id))
+  return candidates.length === 1 ? candidates[0] : null
+}

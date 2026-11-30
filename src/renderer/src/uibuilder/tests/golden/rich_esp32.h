@@ -11,6 +11,9 @@
 #include <AsyncTCP.h>
 #include <ESPAsyncWebServer.h>
 #include <ESPUI.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
+#include <new>
 #include <DNSServer.h>
 
 // ---- Настройки ----
@@ -20,6 +23,7 @@ static const char UIGEN_TITLE[] = "Rich";
 static const char UIGEN_AP_SSID[] = "Rich-AP";
 static const char UIGEN_AP_PASS[] = "";
 static const char UIGEN_HOSTNAME[] = "espui";
+static const char UIGEN_TEXT_JS[] = "(function () {\n  var add = addToHTML;\n  addToHTML = function (data) {\n    if (data.type !== UI_TEXT_INPUT) return add(data);\n    add(Object.assign({}, data, { value: '' }));\n    var input = document.getElementById('text' + data.id);\n    if (input) input.value = data.value == null \? '' : data.value;\n  };\n})();";
 // Тема оформления (CSS для ESPUI.setCustomCSS; раздаётся только при ESPUI.begin(), не beginLITTLEFS()).
 static const char UIGEN_CUSTOM_CSS[] =
   "html body{background-color:#14161c;color:#e4e7ee;font-family:Segoe UI, Roboto, Arial, sans-serif}"
@@ -67,6 +71,30 @@ uint16_t grFast;
 // ---- Последние отправленные в UI значения (чтобы не слать повторно) ----
 int ui_prev_sldLevel = (-2147483647 - 1);
 
+// Для каждой переменной ждёт последнее значение. Скетч применяет его в ui_loop().
+struct ui_StringUpdate { String* value; void (*apply)(const String&); };
+static portMUX_TYPE ui_pendingLock = portMUX_INITIALIZER_UNLOCKED;
+static ui_StringUpdate ui_pending_secret{};
+static ui_StringUpdate ui_pending_clockText{};
+static void ui_queueString(ui_StringUpdate& slot, const String& value, void (*apply)(const String&)) {
+  auto* copy = new (std::nothrow) String(value);
+  if (!copy || copy->length() != value.length()) { delete copy; return; }
+  portENTER_CRITICAL(&ui_pendingLock);
+  auto* previous = slot.value;
+  slot = {copy, apply};
+  portEXIT_CRITICAL(&ui_pendingLock);
+  delete previous;
+}
+static void ui_applyPending(ui_StringUpdate& slot) {
+  portENTER_CRITICAL(&ui_pendingLock);
+  const ui_StringUpdate ui_update = slot;
+  slot = {};
+  portEXIT_CRITICAL(&ui_pendingLock);
+  if (!ui_update.value) return;
+  ui_update.apply(*ui_update.value);
+  delete ui_update.value;
+}
+
 // ---- Функции пользователя: определите их в своём скетче (тип события — второй аргумент) ----
 void onCamera(Control* sender, int type);  // padCam (Pad: P_FOR_DOWN, P_FOR_UP, P_BACK_DOWN, P_BACK_UP, P_LEFT_DOWN, P_LEFT_UP, P_RIGHT_DOWN, P_RIGHT_UP)
 void onTilt(Control* sender, int type);  // accGyro (Accel)
@@ -75,7 +103,7 @@ void onPick(Control* sender, int type);  // selPick (Select: S_VALUE)
 // ---- Callback'и: UI → устройство ----
 void cb_padMove(Control* sender, int type) {
   (void)sender;
-  padEvent = type;
+  ::padEvent = type;
 }
 
 void cb_btnToggle(Control* sender, int type) {
@@ -88,23 +116,27 @@ void cb_btnToggle(Control* sender, int type) {
 
 void cb_btnFlag(Control* sender, int type) {
   (void)sender;
-  if (type == B_DOWN) flag = !flag;
+  if (type == B_DOWN) ::flag = !::flag;
 }
 
 void cb_sldLevel(Control* sender, int type) {
   (void)type;
-  level = sender->value.toInt();
-  ui_prev_sldLevel = level;
+  ::level = sender->value.toInt();
+  ui_prev_sldLevel = ::level;
 }
 
 void cb_pwdKey(Control* sender, int type) {
   (void)type;
-  secret = sender->value;
+  ui_queueString(ui_pending_secret, sender->value, [](const String& value) {
+    ::secret = value;
+  });
 }
 
 void cb_tmNow(Control* sender, int type) {
   (void)type;
-  clockText = sender->value;
+  ui_queueString(ui_pending_clockText, sender->value, [](const String& value) {
+    ::clockText = value;
+  });
 }
 
 // ---- WiFi ----
@@ -139,7 +171,7 @@ inline void ui_setup() {
   padCam = ESPUI.addControl(ControlType::Pad, "Камера", "", ControlColor::Sunflower, tabCtl, &onCamera);
   btnToggle = ESPUI.addControl(ControlType::Button, "Реле", "Вкл/выкл", ControlColor::Peterriver, tabCtl, &cb_btnToggle);
   btnFlag = ESPUI.addControl(ControlType::Button, "Флаг", "Флаг", ControlColor::Turquoise, tabCtl, &cb_btnFlag);
-  sldLevel = ESPUI.addControl(ControlType::Slider, "Уровень", String(level), ControlColor::Emerald, tabCtl, &cb_sldLevel);
+  sldLevel = ESPUI.addControl(ControlType::Slider, "Уровень", String(::level), ControlColor::Emerald, tabCtl, &cb_sldLevel);
   ESPUI.addControl(ControlType::Min, "", "0", ControlColor::None, sldLevel);
   ESPUI.addControl(ControlType::Max, "", "10", ControlColor::None, sldLevel);
   ESPUI.addControl(ControlType::Step, "", "2", ControlColor::None, sldLevel);
@@ -162,6 +194,7 @@ inline void ui_setup() {
   ESPUI.setElementStyle(sldLevel, "width:90%;");
   ESPUI.setPanelClass(sldLevel, "big card2");
   ESPUI.setInputType(txtDate, "date");
+  ESPUI.setCustomJS(UIGEN_TEXT_JS);
   ESPUI.setCustomCSS(UIGEN_CUSTOM_CSS);
 
   // Запуск веб-интерфейса
@@ -171,6 +204,8 @@ inline void ui_setup() {
 
 // ---- Периодическое обновление: устройство → UI ----
 inline void ui_loop() {
+  ui_applyPending(ui_pending_secret);
+  ui_applyPending(ui_pending_clockText);
   if (ui_dns_on) ui_dns.processNextRequest();
   {
     static uint32_t ui_t_tmNow = 0;
@@ -190,7 +225,7 @@ inline void ui_loop() {
   if (millis() - ui_last < UIGEN_UPDATE_MS) return;
   ui_last = millis();
   {
-    int cur = level;
+    int cur = ::level;
     if (cur != ui_prev_sldLevel) {
       ui_prev_sldLevel = cur;
       ESPUI.updateSlider(sldLevel, cur);

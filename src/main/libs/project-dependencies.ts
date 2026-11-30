@@ -1,8 +1,9 @@
 import { lstat, readFile, readdir, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { defaultProfile, dependencyArgument, declaredDependencies, directHeaders, LIBRARY_MANIFEST, resolveDependencyPlan } from './dependencies'
-import type { DependencyLibrary, DependencyPlan } from './dependencies'
-import { libraryAvailability } from './resolve'
+import { defaultProfile, resolveTransitivePlan, dependencyArgument, declaredDependencies, directHeaders, LIBRARY_MANIFEST, resolveDependencyPlan } from './dependencies'
+import type { DependencyLibrary, DependencyPlan, DependencyRequest } from './dependencies'
+import { arduinoLibraryRoots, libraryAvailability } from './resolve'
+import { readSketchYaml } from '../files/read-sketchyaml'
 import { parseFqbn } from '../cli/fqbn'
 import { isLibName } from '../cli/validate'
 import { bundledLibraries } from './bundled'
@@ -34,7 +35,9 @@ async function libraryIndex(data: string): Promise<DependencyLibrary[] | null> {
     return [{
       name: lib.name, version: lib.version,
       architectures: lib.architectures.filter((a: unknown): a is string => typeof a === 'string'),
-      providesIncludes: Array.isArray(lib.providesIncludes) ? lib.providesIncludes.filter((h: unknown): h is string => typeof h === 'string') : undefined
+      providesIncludes: Array.isArray(lib.providesIncludes) ? lib.providesIncludes.filter((h: unknown): h is string => typeof h === 'string') : undefined,
+      depends: Array.isArray(lib.dependencies) ? lib.dependencies.flatMap((dep: { name?: unknown; version?: unknown } | null) =>
+        dep && typeof dep.name === 'string' ? [dep.name + (typeof dep.version === 'string' && dep.version ? ` (${dep.version})` : '')] : []) : undefined
     }]
   })
   indexCache = { path, mtime: s.mtimeMs, size: s.size, entries }
@@ -80,17 +83,18 @@ export async function readLibraryRequests(root: string, signal?: AbortSignal) {
   return manifest === null ? [] : declaredDependencies(manifest)
 }
 
-export async function planProjectDependencies(root: string, fqbn: string, user: string, data: string): Promise<DependencyPlan> {
-  const yaml = await readProjectFile(root, 'sketch.yaml')
+export async function planProjectDependencies(root: string, fqbn: string, user: string, data: string, choice?: DependencyRequest): Promise<DependencyPlan> {
+  const yaml = await readSketchYaml(root)
   const profile = yaml ? defaultProfile(yaml) : undefined
   if (profile) return { profile, install: [], choose: [], unknown: [], conflicts: [], needsIndex: false }
   const declared = await readLibraryRequests(root)
+  if (choice) declared.push(choice)
   const { headers, local } = await scanProject(root)
   const arch = parseFqbn(fqbn)?.arch ?? ''
   if (!headers.length && !declared.length) {
     return { install: [], choose: [], unknown: [], conflicts: [], needsIndex: false }
   }
-  const { availableHeaders, installed } = libraryAvailability({ userLibraryDirs: [join(user, 'libraries')], dataDirs: [data] }, fqbn, [...headers, ...EXTRA_TRANSPORTS], declared)
+  const { availableHeaders, installed, providers, declaredLibraries, installedDependencies } = libraryAvailability(arduinoLibraryRoots(user, data), fqbn, [...headers, ...EXTRA_TRANSPORTS], declared)
   for (const h of EXTRA_TRANSPORTS) if (local.has(h.toLowerCase())) availableHeaders.add(h)
   // Заголовок от старой копии (AsyncTCP 1.x и т. п.) не считается найденным: ставим актуальную версию из пакета,
   // при сборке она закрепляется через --library (см. shadowing.ts)
@@ -99,8 +103,16 @@ export async function planProjectDependencies(root: string, fqbn: string, user: 
   }
   const inputs = { headers, availableHeaders, installed, declared, arch }
   const preliminary = resolveDependencyPlan({ ...inputs, index: null })
-  if (!preliminary.needsIndex) return preliminary
-  const registry = await libraryIndex(data)
+  const pinnedNames = new Set(declaredLibraries.map((entry) => entry.name.toLowerCase()))
+  const roots = headers.flatMap((header) => {
+    if (local.has(header.toLowerCase())) return []
+    const matches = [...(providers.get(header) ?? [])]
+    const explicit = matches.filter((name) => pinnedNames.has(name))
+    const preferred = PREFERRED_PROVIDERS[header]?.toLowerCase()
+    return explicit.length ? explicit : preferred && matches.includes(preferred) ? [preferred] : matches
+  })
+  const hasDependencies = [...roots, ...declared.map((dep) => dep.name.toLowerCase())].some((name) => installedDependencies.get(name)?.length || /^(espui|esp async webserver)$/.test(name))
+  const registry = preliminary.needsIndex || hasDependencies ? await libraryIndex(data) : null
   const bundled = (await bundledLibraries())?.libraries ?? []
   // Встроенная версия предпочтительнее: она ставится без сети. Реестр нужен, если манифест просит другую версию.
   const pinned = (name: string): boolean => declared.some((d) => d.version && d.name.toLowerCase() === name.toLowerCase() &&
@@ -108,20 +120,12 @@ export async function planProjectDependencies(root: string, fqbn: string, user: 
   const own = new Set(bundled.filter((b) => !pinned(b.name)).map((b) => b.name.toLowerCase()))
   const merged = [...(registry ?? []).filter((l) => !own.has(l.name.toLowerCase())),
     ...bundled.map(({ name, version, architectures, providesIncludes }) => ({ name, version, architectures, providesIncludes }))]
-  const plan = resolveDependencyPlan({ ...inputs, index: merged, partial: !registry })
-  // `lib install --zip-path` не ставит зависимости: добавляем их сами (встроенные — из пакета, остальные — из реестра).
-  const have = new Set([...installed.keys(), ...plan.install.map((d) => d.name.toLowerCase())])
-  const queue = plan.install.map((d) => d.name.toLowerCase())
-  while (queue.length && plan.install.length < 20) {
-    const current = queue.shift()
-    const lib = bundled.find((b) => b.name.toLowerCase() === current)
-    for (const name of lib?.depends ?? []) {
-      if (have.has(name.toLowerCase())) continue
-      have.add(name.toLowerCase())
-      const dep = bundled.find((b) => b.name.toLowerCase() === name.toLowerCase())
-      plan.install.push(dep ? { name: dep.name, version: dep.version } : { name })
-      queue.push(name.toLowerCase())
-    }
+  const plan = preliminary.needsIndex ? resolveDependencyPlan({ ...inputs, index: merged, partial: !registry }) : preliminary
+  const metadata = new Map((registry ?? []).map((lib) => [lib.name.toLowerCase() + '@' + lib.version, lib]))
+  for (const lib of bundled) {
+    const key = lib.name.toLowerCase() + '@' + lib.version
+    metadata.set(key, { ...lib, depends: [...new Set([...(metadata.get(key)?.depends ?? []), ...lib.depends])] })
   }
+  resolveTransitivePlan(plan, installed, installedDependencies, roots, declared, [...metadata.values()], bundled, arch, !!registry)
   return plan
 }

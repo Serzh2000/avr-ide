@@ -105,3 +105,14 @@ export function portPolicy(fqbn: string, defaults: Record<string, string> = {}):
   }
   return 'required'
 }
+
+/** Способ загрузки из свойств той платформы, которую выбрал профиль Arduino CLI. */
+export function stm32ProfilePortPolicy(properties: string): Exclude<PortPolicy, 'optional'> | null {
+  const tool = (/^upload\.tool\.default=(.+)$/m.exec(properties) ?? /^upload\.tool=(.+)$/m.exec(properties))?.[1].trim()
+  const protocol = /^upload\.protocol=(.+)$/m.exec(properties)?.[1].trim()
+  if (tool === 'stm32CubeProg' && /^[012]$/.test(protocol ?? '')) return protocol === '1' ? 'required' : 'none'
+  if (tool && /^(massStorageCopy|bmp_upload|hid_upload|dfu_util|dfu2_upload|maple_upload|stm32flash)$/i.test(tool)) {
+    return /bmp|maple|stm32flash/i.test(tool) ? 'required' : 'none'
+  }
+  return null
+}

@@ -142,7 +142,7 @@ test('несколько вкладок → Tab и parent', () => {
 
 test('both: callback запоминает значение (нет эха в UI)', () => {
   const g = generate(demoProject('esp32'), 'esp32')
-  assert.match(g, /void cb_swLed\(Control\* sender, int type\) \{\n {2}\(void\)sender;\n {2}bool on = \(type == S_ACTIVE\);\n {2}ledOn = on;\n {2}ui_prev_swLed = ledOn \? 1 : 0;/)
+  assert.match(g, /void cb_swLed\(Control\* sender, int type\) \{\n {2}\(void\)sender;\n {2}bool ui_switchActive = \(type == S_ACTIVE\);\n {2}::ledOn = ui_switchActive;\n {2}ui_prev_swLed = ::ledOn \? 1 : 0;/)
   assert.match(g, /ESPUI\.updateSwitcher\(swLed, cur == 1\);/)
 })
 
@@ -152,8 +152,8 @@ test('float: slider округляет, number шлёт строку через 
   withEl(p, { id: 's', type: 'slider', label: 'S', props: {}, binding: { kind: 'var', variable: 'f', direction: 'toUi' } })
   withEl(p, { id: 'n', type: 'number', label: 'N', props: { decimals: 2 }, binding: { kind: 'var', variable: 'f', direction: 'toUi' } })
   const g = generate(p, 'esp32')
-  assert.match(g, /int cur = \(int\)lroundf\(f\);/)
-  assert.match(g, /String cur = String\(f, 2\);/)
+  assert.match(g, /int cur = \(int\)lroundf\(::f\);/)
+  assert.match(g, /String cur = String\(::f, 2\);/)
   assert.match(g, /ESPUI\.updateControlValue\(n, cur\);/)
 })
 
@@ -174,12 +174,35 @@ test('mergeGenerated заменяет только блок между марк�
   const gen = generate(demoProject('esp32'), 'esp32')
   const old = `// моё до\n${GEN_BEGIN}\nстарое\n${GEN_END}\n// моё после\n`
   const merged = mergeGenerated(old, gen)
+  assert.ok(merged)
   assert.ok(merged.startsWith('// моё до\n'))
   assert.ok(merged.endsWith('// моё после\n'))
   assert.ok(!merged.includes('старое'))
   assert.ok(merged.includes('ESPUI.begin('))
   assert.equal(mergeGenerated(null, gen), gen)
-  assert.equal(mergeGenerated('без маркеров', gen), gen)
+  assert.equal(mergeGenerated('без маркеров', gen), null)
+})
+
+test('ESPUI обращается к глобальному on и заполняет поле текста через свойство value', () => {
+  const p = createDefaultProject('esp8266')
+  const switcher = createElement('switcher', p)
+  p.variables.push({ name: 'on', type: 'bool', init: 'false', external: true })
+  switcher.binding = { kind: 'var', variable: 'on', direction: 'both' }
+  p.tabs[0].elements.push(switcher, createElement('text', p))
+  const code = generate(p)
+  assert.match(code, /::on = ui_switchActive;/)
+  assert.match(code, /int8_t cur = ::on \? 1 : 0/)
+  assert.match(code, /ESPUI\.setCustomJS\(UIGEN_TEXT_JS\);/)
+  const literal = /UIGEN_TEXT_JS\[\] = (.+);/.exec(code)?.[1]
+  assert.ok(literal)
+  const js = Function('return ' + literal)() as string
+  const input = { value: '' }
+  const calls: unknown[] = []
+  const add = Function('addToHTML', 'UI_TEXT_INPUT', 'document', js + '\nreturn addToHTML;')(
+    (data: unknown) => calls.push(data), 8, { getElementById: () => input })
+  add({ type: 8, id: 1, value: "O'Brien <b>" })
+  assert.deepEqual(calls, [{ type: 8, id: 1, value: '' }])
+  assert.equal(input.value, "O'Brien <b>")
 })
 
 // ---------- валидатор ----------
@@ -371,4 +394,12 @@ test('data/espui/widgets.json синхронизирован с каталого
   const file = resolve(here, '../../../../../data/espui/widgets.json')
   assert.ok(existsSync(file), 'нет data/espui/widgets.json — запустите tools/export-schema.ts')
   assert.equal(normalize(readFileSync(file, 'utf8')), buildSchema())
+})
+
+test('ESPUI экранирует динамическое значение Label при создании и обновлении', () => {
+  const code = generate(demoProject('esp32'), 'esp32')
+  assert.match(code, /addControl\(ControlType::Label, "[^"]+", ui_escapeLabel\(/)
+  assert.match(code, /ESPUI.updateLabel\(lblTemp, ui_escapeLabel\(cur\)\)/)
+  assert.ok(code.includes('value.replace("<", "&lt;");'))
+  assert.ok(code.includes('value.replace("&", "&amp;");'))
 })

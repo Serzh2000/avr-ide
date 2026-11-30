@@ -28,6 +28,7 @@ test('Pico W: выводы на гребёнках и отдельный диа�
 
 test('платформа Pico W сохраняется; генератор и автогенерация сохраняют обмен со скетчем', () => {
   const p = createDefaultProject('pico-w')
+  p.wifi.apPassword = 'test-pico-panel-785'
   p.device.port = 8080
   p.variables.push({ name: 'enabled', type: 'bool', init: 'false', external: true })
   const relay = createBlock('switch', 'toggle')
@@ -47,7 +48,7 @@ test('платформа Pico W сохраняется; генератор и а
   assert.match(out.header, /#include <RPAsyncTCP.h>/)
   assert.match(out.header, /ARDUINO_RASPBERRY_PI_PICO_W.*ARDUINO_RASPBERRY_PI_PICO_2W/)
   assert.match(out.header, /AsyncWebSocket wd_ws/)
-  assert.match(out.header, /enabled = wd_truthy\(val\)/)
+  assert.match(out.header, /::enabled = wd_truthy\(wd_val\)/)
   assert.doesNotMatch(out.header, /^bool enabled =/m)
   assert.match(out.header, /constrain\(\(int\)v.toFloat\(\), 0, 255\)/)
   assert.match(out.header, /analogWrite\(15, duty\)/)
@@ -59,6 +60,7 @@ test('платформа Pico W сохраняется; генератор и а
 test('шаблоны для Pico W не используют внутренние выводы или АЦП от другой платы', () => {
   for (const t of TEMPLATES) {
     const p = t.build('pico-w')
+    p.wifi.apPassword = 'test-pico-panel-785'
     assert.deepEqual(validate(p).filter((i) => i.severity === 'error'), [], t.id)
     assert.match(generateCpp(p).header, /#include <RPAsyncTCP.h>/, t.id)
   }

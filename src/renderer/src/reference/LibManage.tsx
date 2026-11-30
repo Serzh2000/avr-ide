@@ -10,7 +10,7 @@ import { confirmDialog } from '../shell/dialogs'
 import { Button, Skeleton } from '../shell/kit'
 import { useUi } from '../shell/ui'
 
-type Op = ReturnType<typeof window.api.cli.installLib>
+type Op = () => ReturnType<typeof window.api.cli.installLib>
 
 /** Запуск установки/удаления с выводом в «Вывод»; true — успешно. */
 export async function runLibOp(p: Op, label: string): Promise<boolean> {
@@ -57,19 +57,19 @@ export function LibActions({ lib, location, onChanged, reveal }: { lib: ProjectL
   const asNew = shadow.find((s) => same(s.preferred.dir, lib.path))
   const canUpdate = location === 'user' && !ambiguous(lib.name) && latest && lib.version && cmpVersion(latest, lib.version) > 0
 
-  const remove = async (name: string, extra?: string): Promise<void> => {
+  const remove = async (name: string, path: string): Promise<void> => {
     if (!status || ambiguous(name)) return
-    if (!(await askRemove(name, extra))) return
-    if (await runLibOp(window.api.cli.uninstallLib(name), `Удаление ${name}`)) onChanged()
+    if (!(await askRemove(name, path))) return
+    if (await runLibOp(() => window.api.cli.uninstallLib(name, path), `Удаление ${name}`)) onChanged()
   }
 
   return (
     <>
       <div className="lib-actions">
-        {canUpdate && <Button size="sm" variant="primary" disabled={busy} data-testid="lib-update" onClick={async () => { if (await runLibOp(window.api.cli.upgradeLib(lib.name), `Обновление ${lib.name}`)) onChanged() }}>Обновить до {latest}</Button>}
+        {canUpdate && <Button size="sm" variant="primary" disabled={busy} data-testid="lib-update" onClick={async () => { if (await runLibOp(() => window.api.cli.upgradeLib(lib.name, lib.path), `Обновление ${lib.name}`)) onChanged() }}>Обновить до {latest}</Button>}
         <Button size="sm" disabled={busy} onClick={() => reveal(lib.path)}>В папке</Button>
         {location === 'user'
-          ? <Button size="sm" disabled={busy || !status || ambiguous(lib.name)} data-testid="lib-remove" onClick={() => void remove(lib.name)}>Удалить</Button>
+          ? <Button size="sm" disabled={busy || !status || ambiguous(lib.name)} data-testid="lib-remove" onClick={() => void remove(lib.name, lib.path)}>Удалить</Button>
           : <span className="dim lib-actions-note">Входит в ядро платы — удаляется вместе с ним.</span>}
       </div>
       {location === 'user' && ambiguous(lib.name) && <p className="dim">Есть несколько копий с таким именем. Нажмите «В папке», чтобы найти нужную.</p>}
@@ -77,13 +77,13 @@ export function LibActions({ lib, location, onChanged, reveal }: { lib: ProjectL
       {asOld && (
         <div className="ref-warn" data-testid="lib-shadow-old">
           <b>Этот заголовок есть в нескольких библиотеках.</b> Для <code>#include &lt;{asOld.header}&gt;</code> IDE выбирает {asOld.preferred.name} {asOld.preferred.version}.
-          {!ambiguous(lib.name) && location === 'user' && <div className="lib-actions"><Button size="sm" disabled={busy} onClick={() => void remove(lib.name)}>Удалить эту копию</Button></div>}
+          {!ambiguous(lib.name) && location === 'user' && <div className="lib-actions"><Button size="sm" disabled={busy} onClick={() => void remove(lib.name, lib.path)}>Удалить эту копию</Button></div>}
         </div>
       )}
       {asNew && (
         <div className="ref-warn" data-testid="lib-shadow-new">
           <b>Другие библиотеки с тем же заголовком</b> · {asNew.others.map((o) => `${o.name}${o.version ? ' ' + o.version : ''}`).join(', ')}.
-          <div className="lib-actions">{asNew.others.filter((o) => !ambiguous(o.name)).map((o) => <Button key={o.dir} size="sm" disabled={busy} onClick={() => void remove(o.name)}>Удалить {o.name}{o.version ? ' ' + o.version : ''}</Button>)}</div>
+          <div className="lib-actions">{asNew.others.filter((o) => !ambiguous(o.name)).map((o) => <Button key={o.dir} size="sm" disabled={busy} onClick={() => void remove(o.name, o.dir)}>Удалить {o.name}{o.version ? ' ' + o.version : ''}</Button>)}</div>
         </div>
       )}
     </>
@@ -114,7 +114,7 @@ export function LibCatalog({ query, installed, onOpenInstalled, seg, narrow }: {
   const have = cur ? installed.get(cur.name.toLowerCase()) : undefined
 
   const install = async (lib: CatalogLibrary): Promise<void> => {
-    if (await runLibOp(window.api.cli.installLib(lib.name), `Установка ${lib.name}`)) {
+    if (await runLibOp(() => window.api.cli.installLib(lib.name), `Установка ${lib.name}`)) {
       useUi.getState().notify(`Библиотека «${lib.name}» установлена.`, { kind: 'ok', action: { label: 'Открыть в справочнике', run: () => onOpenInstalled(lib.name) } })
     }
   }

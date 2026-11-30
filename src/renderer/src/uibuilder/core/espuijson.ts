@@ -70,7 +70,8 @@ export function staticInitialValue(p: UiProject, el: UiElement): string {
         else if (v.type === 'int') core = String(parseInt(v.init, 10) || 0)
         else core = v.init
       } else if (b.kind === 'pin') core = b.mode === 'analog' ? '0' : 'OFF'
-      return `${pr.prefix ?? ''}${core}${pr.suffix ?? ''}`
+      const value = `${pr.prefix ?? ''}${core}${pr.suffix ?? ''}`
+      return v || b.kind === 'pin' ? value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!) : value
     }
     case 'button':
       return pr.text ?? el.label

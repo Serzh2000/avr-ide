@@ -1,6 +1,7 @@
 // Сопоставление модели веб-дизайнера со скетчем: переменные «из скетча» берут тип и значение из .ino, а исчезнувшие,
 // const и объявленные дважды переменные превращаются в понятные проблемы у привязанных блоков.
 // Чистые функции без React (тестируются напрямую). Разбор скетча — общий с конструктором ESPUI.
+import { pageVariableLimit } from '../../uibuilder/sketch/resolve'
 import { blockVarRefs } from './refs'
 import { walk } from './factory'
 import { parseSketch } from '../../uibuilder/sketch/parse'
@@ -34,12 +35,14 @@ export function resolveWdProject(p: WdProject, sketch: SketchInfo | null): WdRes
     if (!ids.length) add(severity, code, msg, { variable: name })
     for (const id of ids) add(severity, code, msg, { variable: name, blockId: id })
   }
-  const setup = sketch.setup
+  const limit = pageVariableLimit(sketch, 'web_generated.h')
   for (const v of project.variables) {
     const s = sketch.vars.find((x) => x.name === v.name)
     if (v.external) {
-      if (!s) {
-        flag(v.name, 'error', 'sketch-var-missing', `Переменная «${v.name}» не найдена в скетче — её удалили или переименовали. Выберите другую переменную или верните её в скетч.`)
+      if (!s || s.conditional) {
+        flag(v.name, 'error', 'sketch-var-missing', s?.conditional
+          ? `Переменная «${v.name}» объявлена внутри #if. Объявите её там, где она видна странице для выбранной платы.`
+          : `Переменная «${v.name}» не найдена в скетче — её удалили или переименовали. Выберите другую переменную или верните её в скетч.`)
         continue
       }
       if (!s.type) {
@@ -50,8 +53,8 @@ export function resolveWdProject(p: WdProject, sketch: SketchInfo | null): WdRes
       v.init = s.initValue
       const writes = project.blocks.length > 0 && usedFromUi(project, v.name)
       if (s.isConst && writes) flag(v.name, 'error', 'sketch-var-const', `Переменная «${v.name}» объявлена как const — страница не сможет её менять. Уберите const в скетче (строка ${s.line}) или выберите направление «на страницу».`)
-      if (setup && s.offset > setup.offset)
-        flag(v.name, 'warning', 'sketch-var-late', `Переменная «${v.name}» объявлена в строке ${s.line}, ниже setup(): подключение web_generated.h не увидит её. Перенесите объявление выше setup().`)
+      if (limit && s.endOffset > limit.offset)
+        flag(v.name, 'error', 'sketch-var-after-include', `Переменная «${v.name}» объявлена в строке ${s.line}, после места подключения web_generated.h. Перенесите объявление выше подключения страницы.`)
     } else {
       const n = sketch.names.get(v.name)
       if (n) {
@@ -73,5 +76,5 @@ function usedFromUi(p: WdProject, name: string): boolean {
 
 /** Удобно для тестов и «подхвата»: разбор скетча + сопоставление. */
 export function resolveWdProjectFromCode(p: WdProject, code: string | null): WdResolveResult {
-  return resolveWdProject(p, code === null ? null : parseSketch(code))
+  return resolveWdProject(p, code === null ? null : parseSketch(code, p.platform))
 }

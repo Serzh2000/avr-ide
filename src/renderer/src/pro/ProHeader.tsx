@@ -8,7 +8,7 @@ import { Chip, Select, Spinner, usePopoverClose } from '../shell/kit'
 import type { ProActionKind } from '../../../main/pro/ipc'
 import { useBuild } from '../build/useBuild'
 import { ElapsedText } from '../shell/BuildTimer'
-import { initProBuild, useProBuild } from './buildStore'
+import { initProBuild, openConfigurations, useProBuild } from './buildStore'
 import { initHw, openBottom, useHw } from './hwStore'
 import { headerProbe, initProgrammer } from './programmer'
 import { normalizeProgrammerKind } from '../../../shared/pro/programmers'
@@ -96,7 +96,7 @@ export default function ProHeader(): ReactNode {
     { id: 'build', title: 'Собрать проект STM32', icon: 'check', run: () => void runProAction('build'), disabled: !project || building },
     ...(building ? [{ id: 'cancel', title: 'Остановить сборку', icon: 'stop', run: () => useBuild.getState().cancel() } as const] : []),
     { id: 'debug', title: 'Открыть отладку', icon: 'bolt', run: () => void runProAction('debug'), disabled: !project },
-    { id: 'configs', title: 'Конфигурации сборки…', icon: 'sliders', run: () => useProBuild.getState().setDialog({ kind: 'configs' }), disabled: !project }
+    { id: 'configs', title: 'Конфигурации сборки…', icon: 'sliders', run: openConfigurations, disabled: !project }
   ] : []
 
   return (

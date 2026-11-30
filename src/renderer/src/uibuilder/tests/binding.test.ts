@@ -51,7 +51,7 @@ test('переменные скетча не объявляются в ui_genera
   const { code, issues, regions } = generateWithIssues(r.project, 'esp32')
   assert.deepEqual(issues.filter((i) => i.severity === 'error'), [])
   assert.ok(!/float temperature =/.test(code), 'не должно быть повторного объявления')
-  assert.match(code, /String\(temperature, 2\)/)
+  assert.match(code, /String\(::temperature, 2\)/)
   assert.match(code, /pinMode\(LED_PIN, OUTPUT\)/)
   assert.ok(regions.some((x) => x.elementId === l.id && x.kind === 'update'))
   assert.ok(regions.some((x) => x.elementId === s.id && x.kind === 'callback'))

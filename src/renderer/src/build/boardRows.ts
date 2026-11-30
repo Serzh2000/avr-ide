@@ -12,23 +12,18 @@ export function useBoardRows(): BoardRow[] {
   const boards = useBuild((s) => s.boards)
   const cores = useBuild((s) => s.cores)
   const found = useBuild((s) => s.status?.found)
-  return useMemo(() => {
-    const rows: BoardRow[] = boards.map((b) => ({ name: b.name, fqbn: b.fqbn, installed: true }))
-    const have = new Set(rows.map((r) => r.fqbn))
-    const installedCores = new Set((cores ?? []).map((c) => c.id))
-    for (const p of BOARD_PRESETS) {
-      if (have.has(p.fqbn)) continue
-      // Вариант с параметрами (Blue Pill = GenF1 + pnum) arduino-cli сам не перечисляет: показываем его, если ядро стоит
-      if (hasOptions(p.fqbn)) {
-        rows.push({ name: p.name, fqbn: p.fqbn, installed: !!found && installedCores.has(p.core) })
-        continue
-      }
-      // Если список ядер известен и ядро стоит — платы из него уже пришли из arduino-cli
-      if (found && installedCores.has(p.core)) continue
-      rows.push({ name: p.name, fqbn: p.fqbn, installed: false })
-    }
-    return rows
-  }, [boards, cores, found])
+  return useMemo(() => collectBoardRows(boards, cores, found), [boards, cores, found])
+}
+
+export function collectBoardRows(boards: Pick<BoardRow, 'name' | 'fqbn'>[], cores: Array<{ id: string }> | null, found?: boolean): BoardRow[] {
+  const rows: BoardRow[] = boards.map(({ name, fqbn }) => ({ name, fqbn, installed: true }))
+  const have = new Set(rows.map((r) => r.fqbn))
+  const installedCores = new Set((cores ?? []).map((c) => c.id))
+  // Готовые варианты и известные платы доступны, даже если список CLI ещё не получен.
+  for (const p of BOARD_PRESETS) {
+    if (!have.has(p.fqbn)) rows.push({ name: p.name, fqbn: p.fqbn, installed: !!found && installedCores.has(p.core) })
+  }
+  return rows
 }
 
 /** Строка списка, соответствующая текущему FQBN: точное совпадение (готовый вариант) или плата без параметров. */

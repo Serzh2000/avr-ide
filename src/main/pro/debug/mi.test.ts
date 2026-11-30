@@ -78,3 +78,7 @@ test('битая строка бросает понятную ошибку', () 
 test('miQuote экранирует кавычки и косую', () => {
   assert.equal(miQuote('a"b\\c'), '"a\\"b\\\\c"')
 })
+
+test('строковые аргументы MI занимают одну строку', () => {
+  for (const char of ['\n', '\r', '\0']) assert.throws(() => miQuote('counter' + char), /нельзя использовать/)
+})

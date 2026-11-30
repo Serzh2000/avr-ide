@@ -81,17 +81,19 @@ export function buildMatcher(query: string, o: SearchOptions): MatcherResult {
 }
 
 /** Ищет совпадения построчно. Возвращает не более `limit` штук; `deadline` — момент (ms), после которого поиск прерывается. */
-export function findInText(text: string, re: RegExp, limit: number, deadline = Infinity): { matches: LineMatch[]; truncated: boolean } {
+export function findInText(text: string, re: RegExp, limit: number, deadline = Infinity, regexMode = false): { matches: LineMatch[]; truncated: boolean } {
   const matches: LineMatch[] = []
+  let truncated = false
   const lines = text.split(/\r\n|\n|\r/)
   for (let li = 0; li < lines.length; li++) {
     if ((li & 63) === 0 && Date.now() > deadline) return { matches, truncated: true }
     const full = lines[li]
-    const line = full.length > MAX_LINE ? full.slice(0, MAX_LINE) : full
+    if (regexMode && full.length > MAX_LINE) { truncated = true; continue }
+    const line = full
     re.lastIndex = 0
     let m: RegExpExecArray | null
     while ((m = re.exec(line))) {
-      if (m[0].length === 0) { re.lastIndex++; continue }
+      if (m[0].length === 0) { re.lastIndex += re.unicode && line.codePointAt(re.lastIndex)! > 0xffff ? 2 : 1; continue }
       if (matches.length >= limit) return { matches, truncated: true }
       let from = 0
       let t = line
@@ -102,31 +104,34 @@ export function findInText(text: string, re: RegExp, limit: number, deadline = I
       matches.push({ line: li + 1, col: m.index + 1, len: m[0].length, text: t, start: m.index - from })
     }
   }
-  return { matches, truncated: false }
+  return { matches, truncated }
 }
 
 /** Заменяет все совпадения. В обычном режиме замена — буквальный текст; в regex-режиме работают $1, $&. */
-export function replaceInText(text: string, re: RegExp, replacement: string, regexMode: boolean): { text: string; count: number } {
+export function replaceInText(text: string, re: RegExp, replacement: string, regexMode: boolean, confirmed?: readonly LineMatch[]): { text: string; count: number } {
+  const allowed = confirmed && new Set(confirmed.map((m) => [m.line, m.col, m.len].join(":")))
   let count = 0
   // как и поиск, замена работает построчно (концы строк сохраняются как есть)
   const parts = text.split(/(\r\n|\n|\r)/)
   for (let i = 0; i < parts.length; i += 2) {
-    const r = replaceInLine(parts[i], re, replacement, regexMode)
+    if (regexMode && parts[i].length > MAX_LINE) continue
+    const r = replaceInLine(parts[i], re, replacement, regexMode, allowed && ((col, len) => allowed.has([i / 2 + 1, col, len].join(":"))))
     parts[i] = r.text
     count += r.count
   }
   return { text: parts.join(''), count }
 }
 
-function replaceInLine(text: string, re: RegExp, replacement: string, regexMode: boolean): { text: string; count: number } {
+function replaceInLine(text: string, re: RegExp, replacement: string, regexMode: boolean, allowed?: (col: number, len: number) => boolean): { text: string; count: number } {
   let count = 0
   re.lastIndex = 0
   const out = text.replace(re, (...args: unknown[]) => {
     const m = args[0] as string
-    if (m.length === 0) return m
+    const offsetIndex = args.findIndex((a) => typeof a === 'number')
+    if (m.length === 0 || (allowed && !allowed((args[offsetIndex] as number) + 1, m.length))) return m
     count++
     if (!regexMode) return replacement
-    const groups = args.slice(1, args.findIndex((a) => typeof a === 'number')) as (string | undefined)[]
+    const groups = args.slice(1, offsetIndex) as (string | undefined)[]
     return replacement.replace(/\$(\$|&|\d{1,2})/g, (_s, k: string) => {
       if (k === '$') return '$'
       if (k === '&') return m

@@ -252,7 +252,9 @@
     else if (s.kind === 'var' && s.vtype === 'float') core = Number(v).toFixed(s.decimals == null ? 2 : s.decimals)
     else if (s.kind === 'var' && s.vtype === 'String') core = String(v)
     else core = String(Math.round(Number(v)))
-    return (s.prefix || '') + core + (s.suffix || '')
+    return ((s.prefix || '') + core + (s.suffix || '')).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+    })
   }
   function render(s, v) {
     var ch = chans[keyOf(s)] || {}

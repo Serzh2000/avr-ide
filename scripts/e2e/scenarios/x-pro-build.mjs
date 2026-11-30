@@ -21,6 +21,7 @@ server.unref()
 
 const setSelect = (page, testid, value) => page.eval(`(() => { const s = document.querySelector('[data-testid=${testid}]'); const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set; set.call(s, ${JSON.stringify(value)}); s.dispatchEvent(new Event('change', { bubbles: true })) })()`)
 const noOverflow = (page) => page.eval(`document.documentElement.scrollWidth <= window.innerWidth + 1`)
+const releaseFlags = ['-Wextra', '-static', '-fstack-usage', '-Wl,--print-memory-usage']
 
 export default {
   id: 'x',
@@ -106,7 +107,8 @@ export default {
     await page.click('[data-testid=act-settings]')
     await page.waitExists('[data-testid=settings-toolchain]')
     await page.waitFor(`/Не найден/.test(document.querySelector('[data-testid=toolchain-status]')?.innerText ?? '')`, { what: 'в настройках: компилятор не найден' })
-    assert(await page.exists('[data-testid=toolchain-pick]') && await page.exists('[data-testid=toolchain-install]'), 'кнопки выбора папки и установки')
+    await page.waitExists('[data-testid=toolchain-pick]', { what: 'доступна кнопка выбора папки после проверки компилятора' })
+    await page.waitExists('[data-testid=toolchain-install]', { what: 'доступна кнопка установки' })
     await page.click('[data-testid=toolchain-install]')
     await page.waitExists('[data-testid=pb-toolchain]')
     await page.click('[data-testid=pb-later]')
@@ -123,7 +125,7 @@ export default {
     await page.waitFor(`document.querySelector('[data-testid=pb-cfg-opt]').value === 'Os'`, { what: 'Release: оптимизация -Os' })
     await setSelect(page, 'pb-cfg-opt', 'O2')
     await page.fill('[data-testid=pb-cfg-defs]', 'NDEBUG MY_FLAG=1')
-    await page.fill('[data-testid=pb-cfg-flags]', '-Wextra')
+    await page.fill('[data-testid=pb-cfg-flags]', releaseFlags.join('\n'))
     await page.fill('[data-testid=pb-cfg-defs]', 'плохой макрос!')
     await page.click('[data-testid=pb-cfg-save]')
     await page.waitExists('[data-testid=pb-cfg-error]')
@@ -134,7 +136,7 @@ export default {
     const json1 = JSON.parse(readText(join(proj, 'avride.project.json')))
     assertEq(json1.configurations.Release.optimization, 'O2', 'оптимизация сохранена')
     assertEq(json1.configurations.Release.defines.join(' '), 'NDEBUG MY_FLAG=1', 'макросы сохранены')
-    assertEq(json1.configurations.Release.extraFlags.join(' '), '-Wextra', 'ключи сохранены')
+    assertEq(json1.configurations.Release.extraFlags.join('\n'), releaseFlags.join('\n'), 'каждый ключ сохранён отдельно')
     assertEq(json1.configurations.Debug.optimization, 'Og', 'Debug не тронута')
     await page.waitFor(`/-O2/.test(document.querySelector('[data-testid=pro-cfg][data-name=Release]')?.innerText ?? '')`, { what: 'панель показывает -O2' })
     // Новая конфигурация (копия Debug)
@@ -152,20 +154,25 @@ export default {
     assert(Object.keys(JSON.parse(readText(join(proj, 'avride.project.json'))).configurations).includes('Test'), 'Test записана')
 
     // Экспорт сборки: Makefile и CMakeLists.txt; чужой Makefile не затирается без подтверждения
-    writeFileSync(join(proj, 'Makefile'), 'all:\n\techo мой makefile\n')
+    const foreignMakefile = 'all:\n\techo мой makefile\n'
+    const replaceDialog = '[role=dialog][aria-label="Заменить Makefile и CMakeLists.txt?"]'
+    writeFileSync(join(proj, 'Makefile'), foreignMakefile)
     await page.click('[data-testid=pro-act-export]')
-    await page.waitFor(`document.querySelector('.dlg[role=dialog]')?.innerText.includes('Заменить')`, { what: 'вопрос о замене чужого Makefile' })
-    await page.click({ sel: '.dlg button', text: 'Отмена' })
-    await new Promise((r) => setTimeout(r, 300))
-    assertIncludes(readText(join(proj, 'Makefile')), 'мой makefile', 'чужой Makefile не изменён')
+    await page.waitExists(replaceDialog, { what: 'вопрос о замене чужого Makefile' })
+    assertIncludes(await page.text(replaceDialog + ' .modal-msg'), 'есть Makefile, созданный не AVR IDE', 'диалог называет чужой файл')
+    await page.click({ sel: replaceDialog + ' button', text: 'Отмена' })
+    await page.waitGone(replaceDialog)
+    assertEq(readText(join(proj, 'Makefile')), foreignMakefile, 'чужой Makefile не изменён')
+    assert(!existsSync(join(proj, 'CMakeLists.txt')), 'после отмены CMakeLists.txt не создан')
     await page.click('[data-testid=pro-act-export]')
-    await page.waitFor(`document.querySelector('.dlg[role=dialog]')?.innerText.includes('Заменить')`)
-    await page.click({ sel: '.dlg button', text: 'Заменить' })
+    await page.waitExists(replaceDialog)
+    await page.click({ sel: replaceDialog + ' button', text: 'Заменить' })
     await page.waitFor(`/Экспорт сборки/.test(document.querySelector('[data-testid=toast]')?.innerText ?? '')`, { what: 'сообщение об экспорте' })
     const mk = readText(join(proj, 'Makefile'))
     for (const s of ['# Создан AVR IDE', 'TARGET  = BuildUi', 'ARCH    = -mcpu=cortex-m3 -mthumb -mfloat-abi=soft', '-DSTM32F103xB', 'OPT = -O2', 'startup/startup_stm32f103xb.s', 'LDSCRIPT = linker/STM32F103C8T6_FLASH.ld']) assertIncludes(mk, s, 'Makefile: ' + s)
+    assertIncludes(mk, 'CFG_CFLAGS = -Wextra -fstack-usage\nCFG_LDFLAGS = -static -Wl,--print-memory-usage\n', 'Makefile: ключи разнесены по этапам')
     const cm = readText(join(proj, 'CMakeLists.txt'))
-    for (const s of ['project(BuildUi C ASM)', 'arm-none-eabi-gcc', '$<$<CONFIG:Release>:-O2;-Wextra>', 'STM32F103xB']) assertIncludes(cm, s, 'CMakeLists: ' + s)
+    for (const s of ['project(BuildUi C ASM)', 'arm-none-eabi-gcc', '$<$<CONFIG:Release>:-O2;-Wextra;-fstack-usage>', '$<$<CONFIG:Release>:-static;-Wl,--print-memory-usage>', 'STM32F103xB']) assertIncludes(cm, s, 'CMakeLists: ' + s)
     // повторный экспорт своих файлов — без вопросов
     await page.click('[data-testid=pro-act-export]')
     await new Promise((r) => setTimeout(r, 500))

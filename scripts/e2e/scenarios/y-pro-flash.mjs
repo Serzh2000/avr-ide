@@ -1,12 +1,12 @@
 // Pro-режим: прошивка и отладка через ST-Link НА ИМИТАТОРАХ. Настоящих OpenOCD, GDB и устройств нет: переменные окружения подставляют
 // scripts/e2e/fakes/fake-openocd.mjs и fake-gdb.mjs, список ST-Link задан AVRIDE_PRO_PROBES. Ни одна команда не касается железа.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, assertEq, assertIncludes, openWorkspaceTool, advanceFlashWizard } from '../lib/kit.mjs'
 import { sleep } from '../lib/cdp.mjs'
-import { buildFakeProgram, fakeArmTools } from '../fakes/arm-tools.mjs'
+import { buildFakeProgram, fakeArmTools, fakeOpenOcd } from '../fakes/arm-tools.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FAKES = resolve(HERE, '..', 'fakes')
@@ -52,13 +52,13 @@ export default {
   projects: ['FlashTest'],
   get env() { return {
     AVRIDE_PRO_GCC: fakeArmTools(WORK),
-    AVRIDE_PRO_OPENOCD: join(FAKES, 'fake-openocd.mjs'),
+    AVRIDE_PRO_OPENOCD: fakeOpenOcd(WORK),
     AVRIDE_PRO_GDB: join(FAKES, 'fake-gdb.mjs'),
     AVRIDE_PRO_PROBES: JSON.stringify([{ id: '066DFF485054877267163321', kind: 'stlink', name: 'ST-Link V2-1', serial: '066DFF485054877267163321', driver: 'ok', vcp: true }]),
     AVRIDE_FAKE_LOG: LOG,
     AVRIDE_FAKE_MODE_FILE: MODE
   } },
-  async run({ page, app }) {
+  async run({ page, app, sketchbook }) {
     const state = () => page.eval(`document.querySelector('[data-testid=dbg-state]')?.getAttribute('data-state')`)
     const waitState = (s) => page.waitFor(`document.querySelector('[data-testid=dbg-state]')?.getAttribute('data-state') === '${s}'`, { timeout: 15000, what: 'состояние отладки ' + s })
     const cursorToLine = async (n) => { await page.key('g', { ctrl: true }); await sleep(250); await page.insertText(String(n)); await page.key('Enter'); await sleep(250) }
@@ -68,6 +68,12 @@ export default {
     await page.waitExists('[data-testid=header][data-mode=pro]', { timeout: 40000, what: 'шапка Pro' })
     await page.waitFor(`/ST-Link V2-1/.test(document.querySelector('[data-testid=pro-probe]')?.innerText ?? '')`, { what: 'ST-Link в шапке' })
     assertEq(await page.eval(`window.api.pro.targetInfo('Debug').then((r) => r.ok ? r.data.elf : r.error)`), null, 'готовый ELF из папки не разрешает прошивку')
+    const clean = await page.eval("window.api.pro.clean('Debug')")
+    assert(!clean.ok && /создана вне AVR IDE/.test(clean.error), 'чужую папку сборки нельзя очистить из IDE')
+    const foreignBuild = join(sketchbook, 'FlashTest', 'build', 'Debug')
+    assert(existsSync(join(foreignBuild, 'FlashTest.elf')), 'чужой ELF остался')
+    unlinkSync(join(foreignBuild, 'FlashTest.elf'))
+    rmdirSync(foreignBuild)
     await buildFakeProgram(page)
     await page.waitFor(`document.querySelector('[data-testid=pro-flash]').getAttribute('aria-disabled') === 'false'`, { what: 'кнопка «Прошить» доступна' })
     assertEq(await page.eval(`document.querySelector('[data-testid=pro-debug]').getAttribute('aria-disabled')`), 'false', '«Отладка» доступна')
@@ -109,7 +115,7 @@ export default {
     assertIncludes(cmdline, 'adapter serial 066DFF485054877267163321', 'серийный номер')
     assertIncludes(cmdline, 'target/stm32f1x.cfg', 'цель')
     assertIncludes(cmdline, 'adapter speed 1800', 'скорость')
-    assert(/program \{[^}]*FlashTest\.elf\} verify reset exit/.test(cmdline), 'команда program для elf: ' + cmdline)
+    assert(/program \{[^}]*avride-flash-[^}]*FlashTest\.elf\} verify reset exit/.test(cmdline), 'команда program для elf: ' + cmdline)
     await page.waitFor(`/Начните отладку/.test(document.querySelector('[data-testid=pro-next-step]')?.innerText ?? '')`, { what: '«Дальше: начните отладку»' })
 
     // 4. Ошибки с понятными объяснениями и одним главным действием
@@ -136,7 +142,9 @@ export default {
     assertIncludes(await page.text('.modal'), 'безвозвратно', 'в диалоге сказано про необратимость')
     await page.click({ sel: '.modal button', text: 'Стереть всё' })
     await page.waitFor(`/стёрта/.test(document.querySelector('[data-testid=hw-panel]')?.innerText ?? '')`, { what: 'память стёрта (имитация)' })
-    assert(ocdRuns().some((c) => c.args.some((a) => /flash erase_sector 0 0 last/.test(a))), 'выполнена команда стирания')
+    const eraseRun = ocdRuns().at(-1)
+    assert(eraseRun.args.some((a) => a.includes('foreach bank [flash list]') && a.includes('flash erase_sector $bank 0 last')), 'стираются все найденные внутренние банки')
+    assert(eraseRun.args.includes('adapter serial 066DFF485054877267163321'), 'стирание привязано к подтверждённому программатору')
     // параметры: «подключение при сбросе» попадает в командную строку
     await page.click('[data-testid=hw-back]')
     await page.click({ sel: '[data-testid=hw-panel] summary', text: 'Параметры подключения и записи' })
@@ -162,16 +170,23 @@ export default {
     await page.waitFor(`document.querySelectorAll('.avr-bp-glyph').length === 2`, { what: 'точка на строке 12 (щелчок по полю)' })
 
     // 6. Запуск отладки (F5): остановка в начале main, текущая строка подсвечена, запись в плату НЕ выполнялась
-    const writesBefore = ocdRuns().filter((c) => c.args.some((a) => /^program /.test(a))).length
+    const writesBefore = ocdRuns().filter((c) => c.args.some((a) => /^program /m.test(a))).length
     await page.key('F5')
     await waitState('stopped')
     await page.waitExists('[data-testid=dbg-panel]')
+    await page.waitFor(`/main\\.c:8\\b/.test(document.querySelector('[data-testid=dbg-state]')?.innerText ?? '')`, { what: 'остановка в начале main на строке 8' })
+    const src = join(sketchbook, 'FlashTest', 'src', 'main.c').replace(/\\/g, '/')
+    const frame = await page.eval('window.api.pro.debug.stack().then((r) => r.ok ? r.data[0] : null)')
+    assertEq(frame?.file, src, 'символы указывают на исходник проекта')
     await page.click('[data-testid=dbg-source]')
     await page.waitFor(`document.querySelectorAll('.avr-debug-line').length === 1`, { what: 'подсвечена строка остановки' })
     await openWorkspaceTool(page, 'debug')
-    assertEq(ocdRuns().filter((c) => c.args.some((a) => /^program /.test(a))).length, writesBefore, 'запуск отладки не вызывает program')
+    assertEq(ocdRuns().filter((c) => c.args.some((a) => /^program /m.test(a))).length, writesBefore, 'запуск отладки не вызывает program')
     const cmds = gdbCmds()
-    assert(cmds.some((c) => /^-file-symbol-file/.test(c)), 'символы из ELF')
+    const symbolFile = /^-file-exec-and-symbols "(.+\/avride-flash-[^/]+\/FlashTest\.elf)"$/.exec(cmds.find((c) => c.startsWith('-file-exec-and-symbols')) ?? '')?.[1]
+    assert(symbolFile, 'GDB читает символы из временной копии ELF')
+    const elf = join(sketchbook, 'FlashTest', 'build', 'Debug', 'FlashTest.elf')
+    assert(readFileSync(symbolFile).equals(readFileSync(elf)), 'копия ELF совпадает с результатом сборки')
     assert(cmds.some((c) => /^-target-select extended-remote localhost:\d+/.test(c)), 'подключение к GDB-серверу')
     assert(!cmds.some((c) => /target-download/.test(c)), 'GDB load не вызывался')
     assert(!calls().some((c) => c.WROTE_FLASH), 'запись во Flash не выполнялась')
@@ -184,14 +199,14 @@ export default {
 
     // 7. Продолжить → точка на строке 10; шаг (F10) → 12; шаг → 13 (другая функция)
     await page.key('F5')
-    await page.waitFor(`document.querySelector('[data-testid=dbg-state]')?.getAttribute('data-state') === 'stopped' && /точка останова/.test(document.querySelector('[data-testid=dbg-state]').innerText)`, { timeout: 15000, what: 'остановка на точке' })
+    await page.waitFor(`document.querySelector('[data-testid=dbg-state][data-state=stopped]')?.innerText.includes('main.c:10 · точка останова')`, { timeout: 15000, what: 'точка останова на строке 10' })
     await page.key('F10')
     await page.waitFor(`/:12\\b/.test(document.querySelector('[data-testid=dbg-state]')?.innerText ?? '')`, { timeout: 15000, what: 'шаг на строку 12' })
     await page.key('F11')
     await page.waitFor(`/:13\\b/.test(document.querySelector('[data-testid=dbg-state]')?.innerText ?? '')`, { timeout: 15000, what: 'шаг на строку 13' })
 
     // 8. Данные: стек, переменные и watch, регистры, память, дизассемблер
-    assert(/delay_ms/.test(await page.text('[data-testid=dbg-stack]')), 'в стеке функция delay_ms')
+    await page.waitFor(`/delay_ms/.test(document.querySelector('[data-testid=dbg-stack]')?.innerText ?? '')`, { what: 'в стеке функция delay_ms' })
     await page.click({ sel: '.dbg-tabs button', text: 'Переменные' })
     await page.waitExists('[data-testid=dbg-var][data-name=counter]')
     assertIncludes(await page.text('[data-testid=dbg-var][data-name=counter]'), '39', 'значение counter')
@@ -259,11 +274,13 @@ export default {
     assert(!calls().some((c) => c.WROTE_FLASH), 'после отмены Flash не записывался')
 
     // 11. Снимаем точки, продолжаем (программа «работает»), пауза, остановка (Shift+F5)
+    const removedBefore = gdbCmds().filter((cmd) => cmd.startsWith('-break-delete ')).length
     await page.click({ sel: '.dbg-tabs button', text: 'Точки останова' })
     await page.click('[data-testid=dbg-bp-remove]')
     await page.waitFor(`document.querySelectorAll('[data-testid=dbg-bp]').length === 1`)
     await page.click('[data-testid=dbg-bp-remove]')
     await page.waitFor(`document.querySelectorAll('.avr-bp-glyph').length === 0`, { what: 'точки сняты с поля редактора' })
+    assertEq(gdbCmds().filter((cmd) => cmd.startsWith('-break-delete ')).length, removedBefore + 2, 'обе точки сняты и в GDB')
     await page.key('F5')
     await waitState('running')
     await page.click('[data-testid=dbg-pause]')

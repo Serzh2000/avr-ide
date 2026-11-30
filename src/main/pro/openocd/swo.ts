@@ -16,6 +16,7 @@ export interface SwoRun {
   exe: string
   args: string[]
   port: number
+  signal?: AbortSignal
   /** Объяснение сбоя запуска по журналу OpenOCD */
   explain: (log: string) => FlashError
   onLog?: (line: string) => void
@@ -30,6 +31,7 @@ const FLUSH_MS = 40
 
 /** Запускает OpenOCD и подключается к его серверу трассировки. Резолвится, когда соединение установлено. */
 export function startSwo(run: SwoRun): Promise<SwoHandle> {
+  if (run.signal?.aborted) return Promise.reject(new FlashFailure(ERR.cancelled))
   const child: ChildProcessWithoutNullStreams = spawnTool(run.exe, run.args)
   let log = ''
   let sock: Socket | null = null
@@ -50,27 +52,36 @@ export function startSwo(run: SwoRun): Promise<SwoHandle> {
     run.onData({ text: t, stats: { ...text.stats, ports: { ...text.stats.ports } } })
   }
 
-  const stop = (): Promise<void> => new Promise((res) => {
+  let stopping: Promise<void> | undefined
+  const stop = (): Promise<void> => stopping ??= new Promise((resolve) => {
     stopped = true
     clearTimeout(timer)
+    run.signal?.removeEventListener('abort', abort)
     clearInterval(flushTimer)
     try { sock?.destroy() } catch { /* уже закрыт */ }
-    if (child.exitCode !== null || child.killed) { res(); return }
-    child.once('close', () => res())
-    try { child.kill() } catch { res() }
-    setTimeout(res, 3000)
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) { resolve(); return }
+    const kill = setTimeout(() => child.kill('SIGKILL'), 3000)
+    child.once('exit', () => { clearTimeout(kill); resolve() })
+    child.kill()
   })
 
+  let abort: () => void
   return new Promise<SwoHandle>((resolve, reject) => {
     let settled = false
-    const fail = (e: FlashError): void => { if (settled) return; settled = true; void stop(); reject(new FlashFailure(e)) }
+    const fail = (e: FlashError): void => {
+      if (settled) return
+      settled = true
+      void stop().then(() => reject(new FlashFailure(e)))
+    }
+    abort = () => fail(ERR.cancelled)
+    run.signal?.addEventListener('abort', abort, { once: true })
     const rd = lineReader((l) => { log += l + '\n'; run.onLog?.(l) })
     child.stdout.on('data', (d) => rd.push(d))
     child.stderr.on('data', (d) => rd.push(d))
-    child.on('error', (e) => { if (!settled) { settled = true; reject(e) } })
+    child.on('error', (e) => { if (!settled) { settled = true; void stop(); reject(e) } })
     child.on('close', () => {
       rd.flush()
-      if (!settled) { settled = true; reject(new FlashFailure(run.explain(log))); return }
+      if (!settled) { settled = true; void stop(); reject(new FlashFailure(run.explain(log))); return }
       if (!stopped) { flush(); run.onEnd?.('OpenOCD завершил работу') }
     })
 
@@ -80,8 +91,10 @@ export function startSwo(run: SwoRun): Promise<SwoHandle> {
       if (child.exitCode !== null) return // close-обработчик сообщит об ошибке
       if (Date.now() - started > 20000) { fail({ ...ERR.timeout, title: 'SWO не запустился', hint: 'OpenOCD не открыл сервер трассировки за 20 секунд. Подробности — во вкладке «Вывод».' }); return }
       const s = connect({ host: '127.0.0.1', port: run.port })
+      sock = s
       s.once('connect', () => {
-        sock = s
+        if (stopped || settled) { s.destroy(); return }
+        run.signal?.removeEventListener('abort', abort)
         connected = true
         settled = true
         flushTimer = setInterval(flush, FLUSH_MS)
@@ -95,6 +108,7 @@ export function startSwo(run: SwoRun): Promise<SwoHandle> {
       })
       s.on('error', () => { /* повтор или завершение — решает close */ })
       s.on('close', () => {
+        if (stopped) return
         if (!connected) { timer = setTimeout(tryConnect, 150); return }
         if (!stopped) { flush(); run.onEnd?.('соединение с сервером трассировки закрыто') }
       })

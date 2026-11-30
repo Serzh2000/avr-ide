@@ -48,3 +48,9 @@ export function pickMainIno(folder: string, inos: readonly string[]): string | n
 export function targetFileName(file: string, mainIno: string | null, projectName: string): string {
   return mainIno !== null && file === mainIno ? projectName + '.ino' : file
 }
+
+/** Проверяем конечные имена до создания папки проекта. */
+export function uniqueTargetNames(names: readonly string[], main: string, project: string, ignoreCase: boolean): boolean {
+  const targets = names.map((name) => targetFileName(name, main, project))
+  return new Set(ignoreCase ? targets.map((name) => name.toLowerCase()) : targets).size === targets.length
+}

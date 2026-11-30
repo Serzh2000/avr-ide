@@ -1,13 +1,15 @@
+import { randomUUID } from 'node:crypto'
 // Сессия отладки: arm-none-eabi-gdb в режиме MI3 + GDB-сервер OpenOCD. Загрузка символов из ELF БЕЗ записи в устройство
-// (`-file-symbol-file` + `-target-select extended-remote`); запись во Flash — только loadProgram() по явной кнопке.
+// (`-file-exec-and-symbols` + `-target-select extended-remote`); запись во Flash — только loadProgram() по явной кнопке.
 import type { ChildProcessWithoutNullStreams } from 'child_process'
-import { basename, relative, isAbsolute } from 'path'
+import { relative, isAbsolute } from 'path'
 import type { Breakpoint, DebugEvent, DebugSession, DebugState, DebugVar, DisasmLine, StackFrame } from '../interfaces'
 import { lineReader } from '../openocd/runner'
-import { arr, frameOf, miQuote, num, obj, parseMiLine, str } from './mi'
+import { assertMiLine, arr, frameOf, miQuote, num, obj, parseMiLine, str } from './mi'
 import type { MiRecord, MiTuple } from './mi'
 
-type Pending = { resolve: (r: { cls: string; data: MiTuple }) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
+type MiResult = { cls: string; data: MiTuple; seq: number }
+type Pending = { resolve: (r: MiResult) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
 
 export class GdbError extends Error {
   constructor(msg: string) { super(msg); this.name = 'GdbError' }
@@ -16,8 +18,9 @@ export class GdbError extends Error {
 /** Транспорт MI: токены команд, ответы, асинхронные события. Не знает про OpenOCD — проверяется на имитаторе. */
 export class MiClient {
   private token = 0
+  private seq = 0
   private pending = new Map<number, Pending>()
-  private asyncCbs = new Set<(r: MiRecord) => void>()
+  private asyncCbs = new Set<(r: MiRecord, seq: number) => void>()
   private logCbs = new Set<(l: string) => void>()
   exited = false
   private readonly child: ChildProcessWithoutNullStreams
@@ -30,17 +33,18 @@ export class MiClient {
       let rec: MiRecord | null
       try { rec = parseMiLine(line) } catch { this.log(line); return }
       if (!rec) return
+      const seq = ++this.seq
       if (rec.type === 'result') {
         const p = rec.token !== undefined ? this.pending.get(rec.token) : undefined
         if (!p) return
         this.pending.delete(rec.token!)
         clearTimeout(p.timer)
         if (rec.cls === 'error') p.reject(new GdbError(str(rec.data['msg']) ?? 'Ошибка GDB'))
-        else p.resolve({ cls: rec.cls, data: rec.data })
+        else p.resolve({ cls: rec.cls, data: rec.data, seq })
       } else if (rec.type === 'console' || rec.type === 'target') {
         for (const l of rec.text.split(/\r?\n/)) if (l.trim()) this.log(l)
       } else if (rec.type === 'log') { /* внутренний журнал GDB — не показываем */ }
-      else if (rec.type !== 'prompt') this.asyncCbs.forEach((cb) => cb(rec))
+      else if (rec.type !== 'prompt') this.asyncCbs.forEach((cb) => cb(rec, seq))
     })
     child.stdout.on('data', (d) => out.push(d))
     const err = lineReader((l) => this.log(l))
@@ -50,16 +54,19 @@ export class MiClient {
       out.flush()
       for (const [, p] of this.pending) { clearTimeout(p.timer); p.reject(new GdbError('GDB завершился.')) }
       this.pending.clear()
-      this.asyncCbs.forEach((cb) => cb({ type: 'exec', cls: 'exited-process', data: {} }))
+      const seq = ++this.seq
+      this.asyncCbs.forEach((cb) => cb({ type: 'exec', cls: 'exited-process', data: {} }, seq))
     })
   }
 
   private log(l: string): void { this.logCbs.forEach((cb) => cb(l)) }
-  onAsync(cb: (r: MiRecord) => void): () => void { this.asyncCbs.add(cb); return () => { this.asyncCbs.delete(cb) } }
+  onAsync(cb: (r: MiRecord, seq: number) => void): () => void { this.asyncCbs.add(cb); return () => { this.asyncCbs.delete(cb) } }
   onLog(cb: (l: string) => void): () => void { this.logCbs.add(cb); return () => { this.logCbs.delete(cb) } }
 
-  send(cmd: string, timeoutMs = this.timeoutMs): Promise<{ cls: string; data: MiTuple }> {
-    if (this.exited) return Promise.reject(new GdbError('GDB уже завершён.'))
+  async send(cmd: string, timeoutMs = this.timeoutMs): Promise<MiResult> {
+    assertMiLine(cmd)
+    if (!/^-[a-z][\w-]*(?: |$)/.test(cmd)) throw new GdbError('Неверная команда отладчика.')
+    if (this.exited) throw new GdbError('GDB уже завершён.')
     const t = ++this.token
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(t); reject(new GdbError(`GDB не ответил на «${cmd.split(' ')[0]}».`)) }, timeoutMs)
@@ -89,6 +96,8 @@ function toBreakpoint(b: MiTuple, root: string | null): Breakpoint {
 export class GdbDebugSession implements DebugSession {
   readonly id: string
   private st: DebugState = 'stopped'
+  private stateRevision = 0
+  private lastEvent: DebugEvent = { state: 'stopped' }
   private evCbs = new Set<(e: DebugEvent) => void>()
   private stopWaiters: ((e: DebugEvent) => void)[] = []
 
@@ -96,13 +105,14 @@ export class GdbDebugSession implements DebugSession {
   private readonly root: string | null
   private readonly stopServer: () => Promise<void>
 
-  constructor(mi: MiClient, root: string | null, stopServer: () => Promise<void>, id = 'dbg-' + Date.now()) {
+  constructor(mi: MiClient, root: string | null, stopServer: () => Promise<void>, id = 'dbg-' + randomUUID()) {
     this.mi = mi
     this.root = root
     this.stopServer = stopServer
     this.id = id
-    mi.onAsync((r) => {
+    mi.onAsync((r, seq) => {
       if (r.type !== 'exec') return
+      if (r.cls === 'running' || r.cls === 'stopped' || r.cls === 'exited-process') this.stateRevision = seq
       if (r.cls === 'running') { if (this.st !== 'running') this.emit({ state: 'running' }) }
       else if (r.cls === 'stopped') {
         const reason = str(r.data['reason'])
@@ -115,6 +125,7 @@ export class GdbDebugSession implements DebugSession {
 
   private emit(e: DebugEvent): void {
     this.st = e.state
+    this.lastEvent = e
     this.evCbs.forEach((cb) => cb(e))
     if (e.state !== 'running') { const w = this.stopWaiters; this.stopWaiters = []; w.forEach((f) => f(e)) }
   }
@@ -124,17 +135,21 @@ export class GdbDebugSession implements DebugSession {
   state(): DebugState { return this.st }
 
   waitStopped(ms = 30000): Promise<DebugEvent> {
-    if (this.st !== 'running') return Promise.resolve({ state: this.st })
+    if (this.st !== 'running') return Promise.resolve(this.lastEvent)
     return new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new GdbError('Программа не остановилась за отведённое время.')), ms)
-      this.stopWaiters.push((e) => { clearTimeout(t); resolve(e) })
+      const done = (e: DebugEvent): void => { clearTimeout(t); resolve(e) }
+      const t = setTimeout(() => {
+        this.stopWaiters = this.stopWaiters.filter((waiter) => waiter !== done)
+        reject(new GdbError('Программа не остановилась за отведённое время.'))
+      }, ms)
+      this.stopWaiters.push(done)
     })
   }
 
   private async exec(cmd: string): Promise<void> {
     const r = await this.mi.send(cmd)
     // ^running приходит раньше *running: фиксируем состояние сразу, чтобы waitStopped не принял старое «остановлено»
-    if (r.cls === 'running' && this.st !== 'running') this.emit({ state: 'running' })
+    if (r.cls === 'running' && this.stateRevision < r.seq && this.st !== 'running') this.emit({ state: 'running' })
   }
   resume(): Promise<void> { return this.exec('-exec-continue') }
   pause(): Promise<void> { return this.exec('-exec-interrupt') }
@@ -147,7 +162,7 @@ export class GdbDebugSession implements DebugSession {
     if (this.root && isAbsolute(file)) {
       const rel = relative(this.root, file)
       if (!rel.startsWith('..') && !isAbsolute(rel)) return rel.replace(/\\/g, '/')
-      return basename(f)
+      throw new GdbError('Точка останова находится за пределами проекта.')
     }
     return f
   }

@@ -4,7 +4,7 @@
 // Подход: текст «маскируется» (комментарии и содержимое строк/символов заменяются пробелами, длина и переводы строк сохраняются),
 // затем по маске идёт проход с учётом глубины скобок. Всё, что внутри { } функции, пропускается — поэтому локальные
 // переменные никогда не принимаются за глобальные. Это не полноценный парсер C++: шаблоны, макросы с побочными эффектами
-// и #if-ветвления разбираются «как есть» (см. тесты).
+// и условия препроцессора с неизвестными значениями разбираются осторожно.
 import type { VarType } from '../core/types'
 
 export interface SketchVar {
@@ -27,6 +27,7 @@ export interface SketchVar {
   init: string | null
   /** Начальное значение, пригодное для превью (число/true/false/строка) или ''. */
   initValue: string
+  conditional?: boolean
 }
 
 export interface SketchPin {
@@ -60,6 +61,7 @@ export interface SketchInclude {
   line: number
   offset: number
   endOffset: number
+  tokenEnd?: number
 }
 
 export interface SketchName {
@@ -74,6 +76,7 @@ export interface SketchInfo {
   includes: SketchInclude[]
   setup: SketchFunc | null
   loop: SketchFunc | null
+  ambiguousEntrypoints?: boolean
   /** Все глобальные идентификаторы (для проверки конфликтов имён). */
   names: Map<string, SketchName>
 }
@@ -103,6 +106,16 @@ export function maskCode(code: string): string {
         out.push(' ', ' ')
         i += 2
       }
+    } else if (c === '"' && /(?:^|[^\w])(?:u8|u|U|L)?R$/.test(code.slice(Math.max(0, i - 5), i)) &&
+        /^"[^\s()\\]{0,16}\(/.test(code.slice(i, i + 18))) {
+      const start = /^"([^\s()\\]{0,16})\(/.exec(code.slice(i, i + 18))!
+      const close = ')' + start[1] + '"'
+      const end = code.indexOf(close, i + start[0].length)
+      const limit = end < 0 ? n : end + close.length
+      out.push('"')
+      for (i++; i < limit - 1; i++) out.push(blank(code[i]))
+      out.push(end < 0 ? blank(code[i]) : '"')
+      i++
     } else if (c === '"') {
       out.push('"')
       i++
@@ -142,6 +155,59 @@ export function maskCode(code: string): string {
     }
   }
   return out.join('')
+}
+
+/** Исключает ветки, которые точно выключены. Смещения исходника сохраняются. */
+type BranchPoint = { name: string; active: boolean; remaining: boolean }
+
+type SketchPlatform = string | null | undefined
+
+export function maskInactiveCode(code: string, definiteOnly = false, branches?: Map<number, BranchPoint>, platform?: SketchPlatform): string {
+  const masked = maskCode(code)
+  const stack: Array<{ parent: boolean; parentDefinite: boolean; remaining: boolean; remainingDefinite: boolean }> = []
+  let active = true
+  let definite = true
+  const defined = (name: string): boolean | undefined => {
+    if (!platform) return undefined
+    if (name === 'ESP32' || name === 'ARDUINO_ARCH_ESP32') return platform === 'esp32'
+    if (name === 'ESP8266' || name === 'ARDUINO_ARCH_ESP8266') return platform === 'esp8266'
+    return undefined
+  }
+  return masked.replace(/[^\r\n]+/g, (line: string, offset: number) => {
+    const directive = /^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b\s*(.*?)\s*$/.exec(line)
+    if (directive) {
+      const [, name, condition] = directive
+      const macro = /^(!\s*)?defined\s*(?:\(\s*(\w+)\s*\)|(\w+))$/.exec(condition)
+      const present = macro ? defined(macro[2] ?? macro[3]) : undefined
+      const value = /^(?:\(\s*)?0(?:\s*\))?$/.test(condition) ? false
+        : /^(?:\(\s*)?1(?:\s*\))?$/.test(condition) ? true : undefined
+      const expression = present === undefined ? value : macro?.[1] ? !present : present
+      if (name === 'if' || name === 'ifdef' || name === 'ifndef') {
+        const symbol = defined(condition)
+        const known = name === 'if' ? expression : symbol === undefined ? undefined : name === 'ifdef' ? symbol : !symbol
+        stack.push({ parent: active, parentDefinite: definite, remaining: known !== true, remainingDefinite: known === false })
+        active &&= known !== false
+        definite &&= known === true
+      } else if (name === 'endif') {
+        const branch = stack.pop()
+        branches?.set(offset, { name, active, remaining: !!branch?.parent && branch.remaining })
+        active = branch?.parent ?? true
+        definite = branch?.parentDefinite ?? true
+      } else {
+        const branch = stack.at(-1)
+        if (branch) {
+          const known = name === 'else' ? true : expression
+          active = branch.parent && branch.remaining && known !== false
+          definite = branch.parentDefinite && branch.remainingDefinite && known === true
+          branch.remaining &&= known !== true
+          branch.remainingDefinite &&= known === false
+        }
+      }
+      if (name !== 'endif') branches?.set(offset, { name, active, remaining: false })
+      return ' '.repeat(line.length)
+    }
+    return (definiteOnly ? definite : active) ? line : ' '.repeat(line.length)
+  })
 }
 
 const TYPE_MAP: Record<string, VarType> = {
@@ -240,8 +306,10 @@ function splitTopLevel(s: string): Array<[number, number]> {
   return out
 }
 
-export function parseSketch(code: string): SketchInfo {
-  const m = maskCode(code)
+export function parseSketch(code: string, platform?: SketchPlatform): SketchInfo {
+  const branches = new Map<number, BranchPoint>()
+  const m = maskInactiveCode(code, false, branches, platform)
+  const definite = maskInactiveCode(code, true, undefined, platform)
   const n = m.length
   const lineStarts: number[] = [0]
   for (let i = 0; i < n; i++) if (code[i] === '\n') lineStarts.push(i + 1)
@@ -261,14 +329,35 @@ export function parseSketch(code: string): SketchInfo {
     if (!info.names.has(name)) info.names.set(name, { line, kind })
   }
 
-  /** Индекс парной закрывающей скобки (по маске) или n. */
+  /** У всех возможных веток должна быть общая закрывающая скобка. */
   const matchBrace = (open: number): number => {
     let d = 0
+    const stack: Array<{ start: number; active: boolean; ends: number[] }> = []
     for (let i = open; i < n; i++) {
+      const point = branches.get(i)
+      if (point) {
+        if (point.name === 'if' || point.name === 'ifdef' || point.name === 'ifndef') {
+          stack.push({ start: d, active: point.active, ends: [] })
+        } else {
+          const frame = stack.at(-1)
+          if (frame) {
+            if (frame.active) frame.ends.push(d)
+            if (point.name === 'endif') {
+              stack.pop()
+              if (point.remaining) frame.ends.push(frame.start)
+              d = frame.ends[0] ?? frame.start
+              if (frame.ends.some((end) => end !== d)) return n
+            } else {
+              d = frame.start
+              frame.active = point.active
+            }
+          }
+        }
+      }
       if (m[i] === '{') d++
       else if (m[i] === '}') {
         d--
-        if (d === 0) return i
+        if (d === 0) return stack.length ? n : i
       }
     }
     return n
@@ -378,6 +467,7 @@ export function parseSketch(code: string): SketchInfo {
         initValue: initPreview(init, mapped.type)
       }
       if (mapped.note) v.note = mapped.note
+      if (definite.slice(start, end).trim() === '') v.conditional = true
       if (info.names.has(d.name)) continue // повторное объявление (#if-ветки) — первое побеждает
       info.vars.push(v)
       claim(d.name, line, isConst ? 'const' : 'var')
@@ -450,8 +540,10 @@ export function parseSketch(code: string): SketchInfo {
     } else if (c === '{' && parenDepth === 0) {
       const head = m.slice(stmtStart, i)
       const close = matchBrace(i)
+      if (close === n) info.ambiguousEntrypoints = true
       const hp = firstTopLevel(head, '(')
       const he = firstTopLevel(head, '=')
+      const templateFunc = /^template\s*</.test(head.trim()) && /\)\s*(?:const\s*|noexcept\s*)*$/.test(head)
       const isFunc = hp >= 0 && (he < 0 || hp < he) && !SKIP_START.test(head.trim()) && /\)\s*(const|noexcept|override|final|\s)*\s*$/.test(head)
       if (isFunc) {
         recordFunc(stmtStart, head, hp, i, close, false)
@@ -459,6 +551,7 @@ export function parseSketch(code: string): SketchInfo {
         i = close + 1
         continue
       }
+      if (templateFunc || /^(?:inline\s+)?namespace\b/.test(head.trim())) stmtStart = -1
       // инициализатор или тело struct/enum/namespace — пропускаем и продолжаем оператор
       i = close + 1
       continue
@@ -476,7 +569,7 @@ export function parseSketch(code: string): SketchInfo {
     if (inc) {
       const orig = code.slice(ls, le)
       const hm = /^#\s*include\s*[<"]([^>"]+)[>"]/.exec(orig)
-      info.includes.push({ header: hm ? hm[1] : '', line, offset: ls, endOffset: le })
+      info.includes.push({ header: hm ? hm[1] : '', line, offset: ls, endOffset: le, tokenEnd: hm ? ls + hm[0].length : le })
       return
     }
     const def = /^#\s*define\s+([A-Za-z_]\w*)(\()?/.exec(maskedLine)
@@ -526,8 +619,11 @@ export function parseSketch(code: string): SketchInfo {
     }
     info.funcs.push(f)
     claim(name, f.line, 'func')
-    if (name === 'setup' && !info.setup && !proto) info.setup = f
-    if (name === 'loop' && !info.loop && !proto) info.loop = f
+    if (!proto && (name === 'setup' || name === 'loop')) {
+      if (close === n) info.ambiguousEntrypoints = true
+      if (info[name]) info.ambiguousEntrypoints = true
+      else info[name] = f
+    }
   }
 
   // прототипы обработчиков: «void onFoo(Control*, int);» — проход по оставшимся объявлениям не видит их (analyzeDecl пропускает «(»)

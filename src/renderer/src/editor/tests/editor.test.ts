@@ -409,3 +409,11 @@ test('форматирование: скобка на отдельной стр�
   const src = 'void f()\n{\nif (a)\n{\nb();\n}\n}\n'
   assert.equal(formatCode(src), 'void f()\n{\n  if (a)\n  {\n    b();\n  }\n}\n')
 })
+
+test('форматирование сохраняет пробелы и переводы строк внутри raw-литерала', () => {
+  const raw = 'u8R"data(  первая  \r\n  #вторая  \n\t\r\n  )data"'
+  const source = 'void setup() {\nconst char* html = ' + raw + ';\nint next = 1;\n}\n'
+  const result = formatCode(source)
+  assert.ok(result.includes(raw))
+  assert.match(result, /\n  int next = 1;/)
+})

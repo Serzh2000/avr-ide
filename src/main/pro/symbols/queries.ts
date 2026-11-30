@@ -221,7 +221,7 @@ function lineStarts(text: string): number[] {
 const escapeRe = (s: string): string => s.replace(/[$.*+?^${}()|[\]\\]/g, '\\$&')
 
 /** Вхождения слова по границам идентификатора, кроме комментариев и строк. mode 'field' — только после «->» или «.» либо в точке объявления. */
-export function findWord(text: string, name: string, opts: { field?: { line: number } } = {}): RefMatch[] {
+export function findWord(text: string, name: string, opts: { field?: { line: number }; skipMembers?: boolean } = {}): RefMatch[] {
   const masked = maskCode(text)
   const re = new RegExp(`(?<![\\w$])${escapeRe(name)}(?![\\w$])`, 'g')
   const starts = lineStarts(text)
@@ -232,9 +232,11 @@ export function findWord(text: string, name: string, opts: { field?: { line: num
     while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= m.index) lo = mid; else hi = mid - 1 }
     const line = lo + 1
     const col = m.index - starts[lo] + 1
-    if (opts.field) {
-      const before = masked.slice(Math.max(0, m.index - 4), m.index).trimEnd()
-      if (!(before.endsWith('->') || before.endsWith('.') || line === opts.field.line)) continue
+    if (opts.field || opts.skipMembers) {
+      let i = m.index - 1
+      while (i >= 0 && /\s/.test(masked[i])) i--
+      const member = masked[i] === '.' || masked.slice(Math.max(0, i - 1), i + 1) === '->'
+      if (opts.skipMembers ? member : !member && line !== opts.field?.line) continue
     }
     const end = text.indexOf('\n', m.index)
     const lt = text.slice(starts[lo], end < 0 ? text.length : end).replace(/\r$/, '')
@@ -244,7 +246,11 @@ export function findWord(text: string, name: string, opts: { field?: { line: num
   return out
 }
 
-export interface TextSource { all(): { path: string; own: boolean }[]; read(path: string): Promise<string | undefined> }
+export interface TextSource {
+  all(): { path: string; own: boolean }[]
+  read(path: string): Promise<string | undefined>
+  snapshot?(path: string): Promise<{ text: string | undefined; disk: string | undefined }>
+}
 
 /** Какой символ имеется в виду и в каких файлах его искать. */
 function targetOf(ix: ProjectIndex, req: CursorReq): { sym: Sym; name: string; fileScope: string | null } | { error: string } {
@@ -261,7 +267,7 @@ function targetOf(ix: ProjectIndex, req: CursorReq): { sym: Sym; name: string; f
   return { sym, name: w.word, fileScope }
 }
 
-export async function references(ix: ProjectIndex, req: CursorReq, src: TextSource): Promise<{ name: string; refs: RefMatch[]; truncated: boolean } | { error: string }> {
+export async function references(ix: ProjectIndex, req: CursorReq, src: TextSource, forRename = false): Promise<{ name: string; refs: RefMatch[]; truncated: boolean } | { error: string }> {
   const t = targetOf(ix, req)
   if ('error' in t) return t
   const fieldOpt = t.sym.k === 'field' ? { field: { line: -1 } } : {}
@@ -273,7 +279,7 @@ export async function references(ix: ProjectIndex, req: CursorReq, src: TextSour
     if (text === undefined) continue
     const declFile = ix.fileOf(t.sym)?.path
     const opt = t.sym.k === 'field' ? { field: { line: f.path === declFile ? t.sym.l : -1 } } : fieldOpt
-    for (const m of findWord(text, t.name, opt)) { m.path = f.path; refs.push(m) }
+    for (const m of findWord(text, t.name, { ...opt, skipMembers: forRename && t.sym.k === 'variable' })) { m.path = f.path; refs.push(m) }
     if (refs.length > 2000) break
   }
   // объявление в чужом заголовке тоже показываем первой строкой, если оно не попало в список
@@ -296,13 +302,20 @@ export async function renamePlan(ix: ProjectIndex, req: CursorReq, newName: stri
   const macroClash = clash.find((s) => s.k === 'macro')
   if (macroClash) return { ok: false, error: `Имя «${newName}» уже занято макросом (${ix.fileOf(macroClash)?.path.split('/').pop()}:${macroClash.l}).` }
   const warning = clash.length ? `Имя «${newName}» уже есть в проекте (${ix.fileOf(clash[0])?.path.split('/').pop()}:${clash[0].l}) — возможен конфликт.` : undefined
-  const r = await references(ix, req, src)
+  const snapshots = new Map<string, { text: string | undefined; disk: string | undefined }>()
+  const r = await references(ix, req, { all: () => src.all(), read: async (path) => {
+    const snapshot = await (src.snapshot?.(path) ?? src.read(path).then((text) => ({ text, disk: text })))
+    snapshots.set(path, snapshot)
+    return snapshot.text
+  } }, true)
   if ('error' in r) return { ok: false, error: r.error }
+  if (r.truncated) return { ok: false, error: 'Слишком много замен. Уточните переименование.' }
   const byFile = new Map<string, RefMatch[]>()
   for (const m of r.refs) { const a = byFile.get(m.path); if (a) a.push(m); else byFile.set(m.path, [m]) }
   const files = []
   for (const [path, matches] of byFile) {
-    const text = (await src.read(path)) ?? ''
+    const { text, disk } = snapshots.get(path)!
+    if (text === undefined || disk === undefined) return { ok: false, error: 'Не удалось прочитать файл для переименования.' }
     // замена от конца к началу: позиции не сдвигаются
     const starts = lineStarts(text)
     let out = text
@@ -310,7 +323,7 @@ export async function renamePlan(ix: ProjectIndex, req: CursorReq, newName: stri
       const at = starts[m.line - 1] + m.col - 1
       out = out.slice(0, at) + newName + out.slice(at + m.len)
     }
-    files.push({ path, count: matches.length, matches, newText: out })
+    files.push({ path, count: matches.length, matches, previous: text, previousDisk: disk, newText: out })
   }
   if (files.length === 0) return { ok: false, error: 'Вхождений для замены не найдено.' }
   return { ok: true, name: t.name, newName, kind: t.sym.k, files, warning }

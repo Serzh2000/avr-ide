@@ -9,6 +9,7 @@ import {
 } from './core/index'
 import type { Platform, WizAccent, WizItem, WizKind, WizTarget, WizardSpec } from './core/index'
 import type { SketchInfo } from '../uibuilder/sketch/parse'
+import { pageVariableLimit } from '../uibuilder/sketch/resolve'
 import { Button, Dialog } from '../shell/kit'
 
 type Step = 'start' | 'items' | 'links' | 'wifi' | 'look' | 'done'
@@ -26,6 +27,7 @@ const KIND_ICON: Record<WizKind, string> = { switch: '⏻', button: '●', slide
 export interface PageWizardProps {
   /** Ответы прошлого раза (project.wizard) или null — новая страница. */
   initial: WizardSpec | null
+  initialFor?: Partial<Record<WizTarget, WizardSpec>>
   /** С какой страницы начинать, если в ответах она не выбрана. */
   defaultTarget: WizTarget
   /** Какие страницы доступны для платы (ESPUI — только ESP32 / ESP8266). */
@@ -38,6 +40,7 @@ export interface PageWizardProps {
   /** Плата не поддерживает такую страницу. */
   noBoardFor: (t: WizTarget) => boolean
   sketch: SketchInfo | null
+  fqbn?: string
   onClose: () => void
   /** Применить: дальше — подключение к скетчу. */
   onFinish: (spec: WizardSpec) => void
@@ -46,12 +49,13 @@ export interface PageWizardProps {
 }
 
 export default function PageWizard(props: PageWizardProps): ReactNode {
-  const { initial, sketch, onClose, onFinish } = props
-  const [spec, setSpec] = useState<WizardSpec>(() => {
-    const t = initial?.target ?? props.defaultTarget
-    return { ...(initial ?? defaultWizardSpec(props.platformFor(t))), target: t }
+  const { initial, sketch, onClose, onFinish, fqbn } = props
+  const [target, setTarget] = useState<WizTarget>(() => initial?.target && props.targets[initial.target] ? initial.target : props.defaultTarget)
+  const [answers, setAnswers] = useState<Record<WizTarget, WizardSpec>>(() => {
+    const start = (t: WizTarget): WizardSpec => ({ ...(props.initialFor?.[t] ?? (initial?.target === t ? initial : null) ?? defaultWizardSpec(props.platformFor(t))), target: t })
+    return { espui: start('espui'), web: start('web') }
   })
-  const target: WizTarget = spec.target ?? props.defaultTarget
+  const spec = answers[target]
   const platform = props.platformFor(target)
   const espui = target === 'espui'
   const connected = props.connectedFor(target)
@@ -60,11 +64,15 @@ export default function PageWizard(props: PageWizardProps): ReactNode {
   const both = props.targets.espui && props.targets.web
   const [step, setStep] = useState<Step>(initial?.items.length ? 'done' : 'start')
   const [seen, setSeen] = useState<Set<Step>>(() => new Set(initial?.items.length ? STEPS.map((s) => s.id) : ['start']))
-  const problems = useMemo(() => wizardProblems(spec), [spec])
+  const problems = useMemo(() => wizardProblems(spec, platform, sketch, props.fqbn), [spec, platform, sketch, props.fqbn])
   const idx = STEPS.findIndex((s) => s.id === step)
 
   const go = (s: Step): void => { setStep(s); setSeen((v) => new Set(v).add(s)) }
-  const patch = (fn: (s: WizardSpec) => void): void => setSpec((prev) => { const n = JSON.parse(JSON.stringify(prev)) as WizardSpec; fn(n); return n })
+  const patch = (fn: (s: WizardSpec) => void): void => setAnswers((prev) => {
+    const next = structuredClone(prev[target])
+    fn(next)
+    return { ...prev, [target]: next }
+  })
   const patchItem = (id: string, fn: (it: WizItem) => void): void => patch((s) => { const it = s.items.find((x) => x.id === id); if (it) fn(it) })
   const stepProblems = (s: Step): string[] => problems.filter((p) => p.step === s).map((p) => p.text)
 
@@ -77,7 +85,7 @@ export default function PageWizard(props: PageWizardProps): ReactNode {
             <div className="pw-cards two">
               {(['espui', 'web'] as const).map((t) => (
                 <button key={t} type="button" className={'pw-card' + (target === t ? ' on' : '')} data-testid={'wz-target-' + t} aria-pressed={target === t}
-                  onClick={() => patch((s) => { s.target = t })}>
+                  onClick={() => setTarget(t)}>
                   <b>{WIZ_TARGETS[t].title}</b><span>{WIZ_TARGETS[t].hint}</span><span className="pw-dim">Платы: {WIZ_TARGETS[t].boards}</span>
                 </button>
               ))}
@@ -97,7 +105,7 @@ export default function PageWizard(props: PageWizardProps): ReactNode {
             <button key={st.id} type="button" className="pw-card" data-testid={'wz-starter-' + st.id} onClick={() => {
               if (spec.items.length && !window.confirm('Заменить уже выбранные элементы?')) return
               patch((s) => {
-                s.items = starterItems(platform, st)
+                s.items = starterItems(platform, st, fqbn)
                 if (!s.title.trim() || s.title === 'Моё устройство' || WIZ_STARTERS.some((x) => x.title2 === s.title)) s.title = st.title2
               })
               go('items')
@@ -144,7 +152,7 @@ export default function PageWizard(props: PageWizardProps): ReactNode {
         <h4 className="pw-sub">Добавить</h4>
         <div className="pw-cards small">
           {KIND_ORDER.map((k) => (
-            <button key={k} type="button" className="pw-card" data-testid={'wz-add-' + k} onClick={() => patch((s) => { s.items.push(newWizItem(platform, k, s.items)) })}>
+            <button key={k} type="button" className="pw-card" data-testid={'wz-add-' + k} onClick={() => patch((s) => { s.items.push(newWizItem(platform, k, s.items, undefined, fqbn)) })}>
               <b><span className="pw-ic" aria-hidden>{KIND_ICON[k]}</span> {WIZ_KINDS[k].title}</b><span>{WIZ_KINDS[k].hint}</span>
             </button>
           ))}
@@ -156,7 +164,7 @@ export default function PageWizard(props: PageWizardProps): ReactNode {
         <h3 className="pw-q">Как каждый элемент связан с платой?</h3>
         <p className="pw-hint"><b>Пин</b> — элемент сам включает светодиод или читает датчик, код писать не нужно. <b>Переменная</b> — значение попадает в переменную скетча, а что с ним делать, решает ваш код.</p>
         {spec.items.length === 0 && <p className="pw-hint">Сначала добавьте элементы на шаге «Что на странице».</p>}
-        {spec.items.map((it) => <LinkRow key={it.id} it={it} spec={spec} platform={platform} sketch={sketch} patchItem={patchItem} />)}
+        {spec.items.map((it) => <LinkRow key={it.id} it={it} spec={spec} platform={platform} sketch={sketch} fqbn={props.fqbn} patchItem={patchItem} />)}
       </>
     ),
     wifi: () => (
@@ -173,12 +181,14 @@ export default function PageWizard(props: PageWizardProps): ReactNode {
         {spec.wifi.mode === 'ap' ? (
           <div className="pw-form">
             <label>Имя сети<input className="pw-input" value={spec.wifi.apSsid} maxLength={32} onChange={(e) => patch((s) => { s.wifi.apSsid = e.target.value })} /></label>
-            <label>Пароль <span className="pw-dim">(не меньше 8 символов или пусто — без пароля)</span><input className="pw-input" value={spec.wifi.apPassword} maxLength={63} onChange={(e) => patch((s) => { s.wifi.apPassword = e.target.value })} /></label>
+            <label>{espui ? 'Пароль сети' : 'Пароль сети и панели'}<input className="pw-input" type="password" autoComplete="new-password" data-testid="wz-panel-password" value={spec.wifi.apPassword} maxLength={63} onChange={(e) => patch((s) => { s.wifi.apPassword = e.target.value })} /></label>
+            {!espui && <p className="pw-hint">Если страница управляет устройством, придумайте отдельный пароль. Имя для входа на страницу — avride.</p>}
           </div>
         ) : (
           <div className="pw-form">
             <label>Имя домашней сети<input className="pw-input" value={spec.wifi.ssid} maxLength={32} onChange={(e) => patch((s) => { s.wifi.ssid = e.target.value })} data-testid="wz-ssid" /></label>
             <label>Пароль от неё<input className="pw-input" type="password" value={spec.wifi.password} maxLength={63} onChange={(e) => patch((s) => { s.wifi.password = e.target.value })} /></label>
+            {!espui && <label>Пароль панели<input className="pw-input" type="password" autoComplete="new-password" data-testid="wz-panel-password" value={spec.wifi.apPassword} maxLength={63} onChange={(e) => patch((s) => { s.wifi.apPassword = e.target.value })} /></label>}
             <p className="pw-hint">Пароль попадёт в код прошивки. Не выкладывайте такой скетч в открытый доступ.</p>
           </div>
         )}
@@ -257,10 +267,12 @@ export default function PageWizard(props: PageWizardProps): ReactNode {
   )
 }
 
-function LinkRow({ it, spec, platform, sketch, patchItem }: { it: WizItem; spec: WizardSpec; platform: Platform; sketch: SketchInfo | null; patchItem: (id: string, fn: (it: WizItem) => void) => void }): ReactNode {
+function LinkRow({ it, spec, platform, sketch, fqbn, patchItem }: { it: WizItem; spec: WizardSpec; platform: Platform; sketch: SketchInfo | null; fqbn?: string; patchItem: (id: string, fn: (it: WizItem) => void) => void }): ReactNode {
   const k = WIZ_KINDS[it.kind]
-  const pins = pinChoices(platform, k.pinRole)
-  const fits = (sketch?.vars ?? []).filter((v) => v.type && (v.type === k.varType || (k.varType !== 'bool' && (v.type === 'int' || v.type === 'float'))))
+  const pins = pinChoices(platform, k.pinRole, fqbn)
+  const limit = sketch ? pageVariableLimit(sketch, spec.target === 'espui' ? 'ui_generated.h' : 'web_generated.h') : undefined
+  const compatible = (sketch?.vars ?? []).filter((v) => !v.conditional && v.type && (v.type === k.varType || (k.varType !== 'bool' && (v.type === 'int' || v.type === 'float'))))
+  const fits = compatible.filter((v) => !limit || v.endOffset <= limit.offset)
   const taken = new Set(spec.items.flatMap((x) => (x.id !== it.id && x.link.kind === 'var' ? [x.link.name] : [])))
   for (const v of sketch?.vars ?? []) taken.add(v.name)
   const usedPins = new Set(spec.items.flatMap((x) => (x.id !== it.id && x.link.kind === 'pin' ? [x.link.pin] : [])))
@@ -268,18 +280,19 @@ function LinkRow({ it, spec, platform, sketch, patchItem }: { it: WizItem; spec:
     <div className="pw-link" data-testid="wz-link">
       <div className="pw-link-head"><span className="pw-ic" aria-hidden>{KIND_ICON[it.kind]}</span><b>{it.label || k.title}</b><span className="pw-dim">{k.title}</span></div>
       <div className="seg pw-seg">
-        <button type="button" className={it.link.kind === 'pin' ? 'on' : ''} disabled={!pins.length} onClick={() => patchItem(it.id, (x) => { x.link = { kind: 'pin', pin: suggestPin(platform, k.pinRole, usedPins) } })}>Пин платы</button>
+        <button type="button" className={it.link.kind === 'pin' ? 'on' : ''} disabled={!pins.length} onClick={() => patchItem(it.id, (x) => { x.link = { kind: 'pin', pin: suggestPin(platform, k.pinRole, usedPins, fqbn) } })}>Пин платы</button>
         <button type="button" className={it.link.kind === 'var' ? 'on' : ''} onClick={() => patchItem(it.id, (x) => { x.link = { kind: 'var', name: suggestVarName(x.label || k.defaultLabel, taken), existing: false } })}>Переменная в скетче</button>
       </div>
       {it.link.kind === 'pin' ? (
         <label className="pw-line">{k.pinHint}
           <select className="pw-input" value={it.link.pin} onChange={(e) => patchItem(it.id, (x) => { x.link = { kind: 'pin', pin: Number(e.target.value) } })}>
-            {pins.map((p) => <option key={p.pin} value={p.pin}>{p.label}{usedPins.has(p.pin) ? ' — уже занят' : !pinIsSafe(platform, p.pin, k.pinRole) ? ' — лучше не использовать' : ''}</option>)}
+            {pins.map((p) => <option key={p.pin} value={p.pin}>{p.label}{usedPins.has(p.pin) ? ' — уже занят' : !pinIsSafe(platform, p.pin, k.pinRole, fqbn) ? ' — лучше не использовать' : ''}</option>)}
           </select>
-          {checkPin(platform, it.link.pin, k.pinRole).map((pp, i) => <span key={i} className="pw-pin-warn">{pp.message}</span>)}
+          {checkPin(platform, it.link.pin, k.pinRole, fqbn).map((pp, i) => <span key={i} className="pw-pin-warn">{pp.message}</span>)}
         </label>
       ) : (
         <div className="pw-line">
+          {fits.length < compatible.length && <p className="pw-hint">Чтобы выбрать переменную, объявите её выше строки подключения страницы.</p>}
           {fits.length > 0 && (
             <div className="seg pw-seg">
               <button type="button" className={!it.link.existing ? 'on' : ''} onClick={() => patchItem(it.id, (x) => { x.link = { kind: 'var', name: suggestVarName(x.label || k.defaultLabel, taken), existing: false } })}>Новая</button>
@@ -292,7 +305,7 @@ function LinkRow({ it, spec, platform, sketch, patchItem }: { it: WizItem; spec:
             </select>
           ) : (
             <label className="pw-line">Имя переменной — {k.varHint.toLowerCase()}
-              <input className="pw-input mono" value={it.link.name} maxLength={40} onChange={(e) => patchItem(it.id, (x) => { if (x.link.kind === 'var') x.link = { ...x.link, name: e.target.value.replace(/[^A-Za-z0-9_]/g, '') } })} />
+              <input className="pw-input mono" value={it.link.name} onChange={(e) => patchItem(it.id, (x) => { if (x.link.kind === 'var') x.link = { ...x.link, name: e.target.value.replace(/[^A-Za-z0-9_]/g, '') } })} />
             </label>
           )}
           {!it.link.existing && <p className="pw-hint">Страница сама объявит <code>{k.varType} {it.link.name}</code>. В скетче её можно читать и менять, например {k.pinRole.startsWith('out') ? <code>if ({it.link.name}) …</code> : <code>{it.link.name} = датчик.read();</code>}</p>}

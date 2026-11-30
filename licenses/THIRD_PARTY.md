@@ -7,7 +7,7 @@
 | React, Zustand | MIT | интерфейс |
 | Blockly (Google / Raspberry Pi Foundation) | Apache-2.0, см. blockly-LICENSE.txt | вкладка «Блоки»: блочное программирование |
 | ESPUI (фронтенд, s00500/ESPUI) | MIT, см. ESPUI-LICENSE.txt | живое превью конструктора ESPUI |
-| arduino-cli (Arduino SA) | GPL-3.0 или коммерческая, см. arduino-cli-LICENSE.txt | сборка и прошивка; поставляется отдельным исполняемым файлом `arduino-cli.exe` рядом с приложением. Исходный код: https://github.com/arduino/arduino-cli |
+| arduino-cli 1.6.0 (Arduino SA) | GPL-3.0 или коммерческая, см. arduino-cli-LICENSE.txt | сборка и прошивка, отдельный файл `arduino-cli.exe`. [Исходники и скрипты сборки v1.6.0](https://github.com/arduino/arduino-cli/archive/refs/tags/v1.6.0.tar.gz) |
 
 Часть библиотек Arduino поставляется вместе с IDE и ставится в папку библиотек пользователя без интернета — см. раздел «Встроенные библиотеки». Остальные библиотеки пользователь скачивает через arduino-cli со своими лицензиями. Ядра AVR, ESP8266 и ESP32 с инструментами поставляются как «пакеты ядер» — см. раздел ниже.
 
@@ -33,10 +33,10 @@ LGPL-библиотеки подключаются к скетчу пользо�
 | Компонент (версия) | Источник | Лицензия | Проверка |
 |---|---|---|---|
 | Arduino AVR Boards (ядро) 1.8.8 | https://github.com/arduino/ArduinoCore-avr, индекс downloads.arduino.cc | LGPL-2.1+ | проверено по заголовкам исходников ядра (Arduino.h); отдельных файлов лицензии в архиве нет; в архиве есть вложенные сторонние лицензии (bootloaders, drivers, firmwares) |
-| avr-gcc 7.3.0-atmel3.6.1-arduino7 (сборка Arduino, включает binutils и avr-libc) | downloads.arduino.cc | GPL-3.0+ (GCC, binutils); avr-libc — BSD-подобная | не проверено: файлов лицензий в архиве нет |
+| avr-gcc 7.3.0-atmel3.6.1-arduino7 (сборка Arduino, включает binutils и avr-libc) | [Соответствующие исходники и скрипты](#исходники-avr-gcc-730-atmel361-arduino7) | GPL-3.0+ (GCC, binutils); avr-libc — BSD-подобная | не проверено: файлов лицензий в архиве нет |
 | avrdude 8.0-arduino.1 | downloads.arduino.cc | GPL-2.0+ | проверено (LICENSE.txt в архиве: GPL v2) |
 | arduinoOTA 1.3.0 | downloads.arduino.cc | GPL-2.0 (по сведениям проекта arduino/arduinoOTA) | не проверено: файлов лицензии в архиве нет |
-| ctags 5.8-arduino11 (встроенный инструмент arduino-cli) | downloads.arduino.cc | GPL-2.0+ (Exuberant Ctags) | не проверено: в архиве только ctags.exe |
+| ctags 5.8-arduino11 (встроенный инструмент arduino-cli) | [Выпуск Arduino](https://github.com/arduino/ctags/releases/tag/5.8-arduino11) | GPL-2.0+ (Exuberant Ctags) | Исходники, лицензия и файлы сборки в `ctags-5.8-arduino11-source.zip` рядом с установщиком и пакетами. [Дерево исходников Arduino](https://github.com/arduino/ctags/tree/abc8fca7499f44c725122881cd380a88c37abe0e). |
 | dfu-discovery 0.1.2, mdns-discovery 1.1.0, serial-discovery 1.5.2, serial-monitor 0.15.0 (встроенные инструменты arduino-cli) | downloads.arduino.cc, исходники https://github.com/arduino | GPL-3.0 | проверено (LICENSE.txt в каждом архиве: GPL v3) |
 | ESP8266 Arduino Core 3.1.2 | https://github.com/esp8266/Arduino, индекс arduino.esp8266.com | LGPL-2.1 | проверено (LICENSE в архиве; вложенные библиотеки — каждая со своим LICENSE) |
 | xtensa-lx106-elf (GCC 10.3.0, сборка ESP8266 Community) | https://github.com/earlephilhower/esp-quick-toolchain | GPL-3.0+ (GCC, binutils), с исключением для библиотек времени выполнения | не проверено: файлов лицензий в архиве нет |
@@ -47,10 +47,16 @@ LGPL-библиотеки подключаются к скетчу пользо�
 | xtensa-esp-elf-gdb, riscv32-esp-elf-gdb 17.1 | Espressif | GPL-3.0+ (GDB) | не проверено: файлов лицензии в архивах нет |
 | openocd-esp32 0.12.0-esp32 | https://github.com/espressif/openocd-esp32 | GPL-2.0 | не проверено: файла лицензии в архиве нет |
 | esptool 5.3.1 | https://github.com/espressif/esptool | GPL-2.0+ | проверено (LICENSE в архиве: GPL v2) |
-| dfu-util 0.11-arduino5 | downloads.arduino.cc | GPL-2.0 | не проверено: файла лицензии в архиве нет |
+| dfu-util 0.11-arduino5 (версия индекса 0.11.0-arduino5) | [Архив Arduino для Windows](https://downloads.arduino.cc/tools/dfu-util-0.11-arduino5-windows_386.tar.gz) | GPL-2.0 | Текст лицензии в dfu-util-GPL-2.0.txt. Соответствующие исходники именно этой сборки ещё нужно подтвердить у Arduino. [Репозиторий сборки](https://github.com/arduino/dfu-util). |
 | esp32-libs (esp32, c3, c5, c6, h2, p4, p4_es, s2, s3) 3.3.12 — предсобранные библиотеки ESP-IDF | Espressif | ESP-IDF: Apache-2.0 и лицензии вложенных компонентов | не проверено |
 
 Распространяя установщик или пакет ядра с GPL-компонентами, нужно сопровождать их предложением исходного кода (ссылки на репозитории — в таблице выше; исходники GCC/binutils сборок Arduino и Espressif доступны в проектах-источниках) и текстами лицензий. Индексы пакетов (`package_*_index.json`) и индекс библиотек (`library_index.json`), входящие в пакеты, — служебные данные соответствующих проектов.
+
+### Исходники AVR GCC 7.3.0-atmel3.6.1-arduino7
+
+- [Конфигурация, скрипты Windows-сборки и исправления Arduino, включая патчи Atmel](https://github.com/arduino/toolchain-avr/archive/368b87a73e3677071fa44f2182c1ea4cc6a90557.tar.gz). Это снимок [официального релиза Arduino](https://github.com/arduino/toolchain-avr/releases/tag/7.3.0-atmel3.6.1-arduino7).
+- [GCC 7.3.0](https://ftp.gnu.org/gnu/gcc/gcc-7.3.0/gcc-7.3.0.tar.xz). Патчи накладывает `gcc.build.bash` из снимка сборки.
+- Исходные архивы Atmel AVR GNU Toolchain 3.6.1, которые используют скрипты Arduino. [binutils](https://downloads.arduino.cc/tools/opensource/Atmel-AVR-GNU-Toolchain/3.6.1/avr-binutils.tar.bz2), [avr-libc](https://downloads.arduino.cc/tools/opensource/Atmel-AVR-GNU-Toolchain/3.6.1/avr-libc.tar.bz2), [заголовки AVR](https://downloads.arduino.cc/tools/opensource/Atmel-AVR-GNU-Toolchain/3.6.1/avr8-headers.zip). Версии GMP, MPFR, MPC и ссылки на них определяет `build.conf` в этом снимке.
 
 ## Рисунки плат справочника («Платы и распиновка»)
 

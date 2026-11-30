@@ -70,23 +70,24 @@ export default function SearchPanel(): ReactNode {
   const files = s.result?.files ?? []
 
   const doReplace = async (paths: string[], count: number, scope: string): Promise<void> => {
-    if (busy || !paths.length) return
+    if (busy || !paths.length || !s.result) return
     const dirty = paths.filter((p) => isDirty(useProject.getState().docs[p]))
     const a = await confirmDialog({
       title: 'Заменить?',
       message: `«${s.query}» → «${s.replacement}»\n${count} ${plural(count, 'замена', 'замены', 'замен')} ${scope}.` +
-        (dirty.length ? '\n\nНесохранённые правки в этих файлах будут сохранены перед заменой.' : '') +
+        (dirty.length ? '\n\nФайлы с несохранёнными правками будут пропущены.' : '') +
         '\n\nФайлы на диске будут перезаписаны без возможности отмены.',
       buttons: [{ id: 'ok', label: 'Заменить', kind: 'danger' }, { id: 'cancel', label: 'Отмена', kind: 'primary' }]
     })
     if (a !== 'ok') return
     setBusy(true)
     try {
-      if (dirty.length && !(await useProject.getState().saveAll())) return
-      const r = await window.api.search.replace(s.query, s.opts, s.replacement, paths)
+      const clean = paths.filter((p) => !isDirty(useProject.getState().docs[p]))
+      if (!clean.length) { useUi.getState().notify('Сохраните правки и повторите поиск.'); return }
+      const r = await window.api.search.replace(s.query, s.opts, s.replacement, clean, s.result.preview)
       if (!r.ok) { useUi.getState().notify(r.error); return }
       const d = r.data
-      useUi.getState().notify(`Заменено: ${d.replaced} в ${d.files} ${plural(d.files, 'файле', 'файлах', 'файлах')}.` + (d.skipped.length ? ` Пропущено файлов: ${d.skipped.length}.` : ''))
+      useUi.getState().notify(`Заменено: ${d.replaced} в ${d.files} ${plural(d.files, 'файле', 'файлах', 'файлах')}.` + (d.skipped.length + paths.length - clean.length ? ` Пропущено файлов: ${d.skipped.length + paths.length - clean.length}.` : ''))
       await useProject.getState().syncFromDisk()
       await useSearch.getState().run()
     } finally { setBusy(false) }
@@ -129,6 +130,7 @@ export default function SearchPanel(): ReactNode {
               : 'Ничего не найдено')
               : ''}
       </div>
+      {!!s.result?.encodingSkipped && <div className="srch-note">Файлы в другой кодировке пропущены. Для поиска и замены сохраните их в UTF-8.</div>}
       {s.result?.truncated && <div className="srch-note">Показана только часть результатов. Уточните запрос.</div>}
       {s.replaceOpen && total > 0 && !s.loading && (
         <div className="srch-note">

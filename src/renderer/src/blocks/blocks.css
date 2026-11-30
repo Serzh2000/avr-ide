@@ -11,7 +11,8 @@
 .blk-warn { color: var(--warn); font-size: var(--fs-3); }
 .blk-banner { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); padding: var(--sp-3) var(--sp-5); background: var(--accent-soft); border-bottom: 1px solid var(--border); }
 .blk-main { flex: 1; min-height: 0; display: flex; }
-.blk-ws { flex: 1; min-width: 0; position: relative; }
+.blk-ws { flex: 1; min-width: 0; position: relative; --blk-grid: #2c3038; }
+[data-theme='light'] .blk-ws { --blk-grid: #e3e6ea; }
 .blk-code { flex: none; width: min(38%, 460px); min-width: 260px; border-left: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
 .blk-code-head { flex: none; padding: var(--sp-3) var(--sp-5); font-weight: 600; border-bottom: 1px solid var(--border); }
 .blk-dim { color: var(--fg-dim); font-weight: 400; }

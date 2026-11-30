@@ -20,24 +20,46 @@ function sourcesOf(i: ExportInput): string[] {
   return out
 }
 
-const q = (s: string): string => (/[\s"'$#&|;<>()`\\]/.test(s) ? `"${s.replace(/(["\\$`])/g, '\\$1')}"` : s)
+// Make, оболочка и CMake по-разному разбирают спецсимволы.
+function checkExport(i: ExportInput, sources: string[]): void {
+  const { project, deviceDefine } = i
+  for (const p of [...sources, ...project.includes, project.linkerScript]) {
+    if (!/^[A-Za-z0-9_.][A-Za-z0-9_./+-]*$/u.test(p) || /[\r\n]/.test(p)) {
+      throw new Error(`Нельзя экспортировать путь «${p}». Используйте латинские буквы, цифры и знаки _ . + -.`)
+    }
+  }
+  const configs = Object.values(project.configurations)
+  const defines = [...(deviceDefine ? [deviceDefine] : []), ...project.defines,
+    ...configs.flatMap((c) => [...c.defines, ...c.extraFlags.filter((a) => a.startsWith('-D')).map((a) => a.slice(2))])]
+  for (const d of defines) {
+    if (!/^[A-Za-z_]\w*(?:=[A-Za-z0-9_.+-]*)?$/u.test(d) || /[\r\n]/.test(d)) {
+      throw new Error(`Нельзя экспортировать макрос «${d}». Используйте значение из латинских букв, цифр и знаков _ . + -.`)
+    }
+  }
+}
+
+function baseFlags(i: ExportInput) {
+  const debug = { ...i.project.configurations.Debug, extraFlags: [] }
+  return flagsFor({ ...i.project, configurations: { ...i.project.configurations, Debug: debug } }, 'Debug', i.deviceDefine)
+}
 
 export function makefileText(i: ExportInput): string {
   const { project } = i
-  const base = flagsFor(project, 'Debug', i.deviceDefine)
   const srcs = sourcesOf(i)
+  checkExport(i, srcs)
+  const base = baseFlags(i)
   const hasCpp = srcs.some((s) => langOf(s) === 'cpp')
   const cfgNames = Object.keys(project.configurations)
   const cfgBlocks = cfgNames.map((n, idx) => {
     const c = project.configurations[n]
-    const { compile, link } = splitExtra(c.extraFlags)
+    const { compile, link } = splitExtra(c.extraFlags, n)
     const g = debugFlag(c)
     const lines = [
       `OPT = ${optimizationFlag(c)}`,
       `DBG = ${g ?? ''}`,
       `CFG_DEFS = ${c.defines.map((d) => '-D' + d).join(' ')}`,
-      `CFG_CFLAGS = ${compile.map(q).join(' ')}`,
-      `CFG_LDFLAGS = ${link.map(q).join(' ')}`
+      `CFG_CFLAGS = ${compile.join(' ')}`,
+      `CFG_LDFLAGS = ${link.join(' ')}`
     ]
     return `${idx === 0 ? 'ifeq' : 'else ifeq'} ($(CONFIG),${n})\n${lines.join('\n')}`
   })
@@ -50,7 +72,7 @@ export function makefileText(i: ExportInput): string {
 TARGET  = ${project.name}
 CONFIG ?= Debug
 PREFIX ?= arm-none-eabi-
-BUILD   = build/$(CONFIG)
+override BUILD := .avride-make/$(CONFIG)
 
 CC      = $(PREFIX)gcc
 CXX     = $(PREFIX)g++
@@ -59,7 +81,7 @@ SIZE    = $(PREFIX)size
 
 ARCH    = ${base.arch.join(' ')}
 DEFS    = ${defs.join(' ')}
-INCS    = ${project.includes.map((x) => '-I' + q(x)).join(' ')}
+INCS    = ${project.includes.map((x) => '-I' + x).join(' ')}
 LDSCRIPT = ${project.linkerScript}
 
 ${cfgBlocks.join('\n')}
@@ -73,30 +95,30 @@ CXXFLAGS = $(COMMON) ${base.cpp.join(' ')} -MMD -MP
 ASFLAGS = $(COMMON) -x assembler-with-cpp -MMD -MP
 LDFLAGS = $(ARCH) -T$(LDSCRIPT) -Wl,-Map=$(BUILD)/$(TARGET).map,--cref ${base.link.join(' ')} $(CFG_LDFLAGS)
 
-SRCS = ${srcs.map(q).join(' \\\n       ')}
+SRCS = ${srcs.join(' \\\n       ')}
 OBJS = $(addprefix $(BUILD)/obj/,$(addsuffix .o,$(SRCS)))
 LINK = ${hasCpp ? '$(CXX)' : '$(CC)'}
 
 all: $(BUILD)/$(TARGET).elf $(BUILD)/$(TARGET).bin $(BUILD)/$(TARGET).hex
 \t$(SIZE) $(BUILD)/$(TARGET).elf
 
-$(BUILD)/obj/%.c.o: %.c
+$(BUILD)/obj/%.c.o: %.c | check-build-dir
 \t@mkdir -p $(dir $@)
 \t$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/obj/%.cpp.o: %.cpp
+$(BUILD)/obj/%.cpp.o: %.cpp | check-build-dir
 \t@mkdir -p $(dir $@)
 \t$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD)/obj/%.s.o: %.s
+$(BUILD)/obj/%.s.o: %.s | check-build-dir
 \t@mkdir -p $(dir $@)
 \t$(CC) $(ASFLAGS) -c $< -o $@
 
-$(BUILD)/obj/%.S.o: %.S
+$(BUILD)/obj/%.S.o: %.S | check-build-dir
 \t@mkdir -p $(dir $@)
 \t$(CC) $(ASFLAGS) -c $< -o $@
 
-$(BUILD)/$(TARGET).elf: $(OBJS) $(LDSCRIPT)
+$(BUILD)/$(TARGET).elf: $(OBJS) $(LDSCRIPT) | check-build-dir
 \t$(LINK) $(OBJS) $(LDFLAGS) -Wl,--start-group -lc -lm -Wl,--end-group -o $@
 
 $(BUILD)/%.bin: $(BUILD)/%.elf
@@ -105,25 +127,36 @@ $(BUILD)/%.bin: $(BUILD)/%.elf
 $(BUILD)/%.hex: $(BUILD)/%.elf
 \t$(OBJCOPY) -O ihex $< $@
 
-clean:
-\trm -rf build/$(CONFIG)
+check-build-dir:
+\t@test ! -L .avride-make && test ! -L '$(BUILD)'
+\t@mkdir -p .avride-make
+\t@if mkdir '$(BUILD)' 2>/dev/null; then pwd -P > '$(BUILD)/.avride-make-owner'; fi
+\t@test ! -L '$(BUILD)/.avride-make-owner' && test -f '$(BUILD)/.avride-make-owner' && test "$$(cat '$(BUILD)/.avride-make-owner')" = "$$(pwd -P)"
 
-.PHONY: all clean
+clean:
+\t@test ! -L .avride-make && test ! -L '$(BUILD)'
+\t@if test -e '$(BUILD)'; then \\
+\t  test ! -L '$(BUILD)/.avride-make-owner' && test -f '$(BUILD)/.avride-make-owner' && \\
+\t  test "$$(cat '$(BUILD)/.avride-make-owner')" = "$$(pwd -P)" && rm -rf -- '$(BUILD)'; \\
+\tfi
+
+.PHONY: all clean check-build-dir
 -include $(OBJS:.o=.d)
 `
 }
 
 export function cmakeText(i: ExportInput): string {
   const { project } = i
-  const base = flagsFor(project, 'Debug', i.deviceDefine)
   const srcs = sourcesOf(i)
+  checkExport(i, srcs)
+  const base = baseFlags(i)
   const hasCpp = srcs.some((s) => langOf(s) === 'cpp')
   const defs = [...(i.deviceDefine ? [i.deviceDefine] : []), ...project.defines].filter((d, k, a) => a.indexOf(d) === k)
   const cfg = Object.entries(project.configurations)
-  const perCfg = (pick: (c: ProProject['configurations'][string]) => string[]): string =>
-    cfg.map(([n, c]) => { const v = pick(c); return v.length ? `    $<$<CONFIG:${n}>:${v.join(';')}>` : '' }).filter(Boolean).join('\n')
-  const cc = (c: ProProject['configurations'][string]): string[] => [optimizationFlag(c), ...(debugFlag(c) ? [debugFlag(c)!] : []), ...splitExtra(c.extraFlags).compile]
-  const ld = (c: ProProject['configurations'][string]): string[] => splitExtra(c.extraFlags).link
+  const perCfg = (pick: (c: ProProject['configurations'][string], name: string) => string[]): string =>
+    cfg.map(([n, c]) => { const v = pick(c, n); return v.length ? `    $<$<CONFIG:${n}>:${v.join(';')}>` : '' }).filter(Boolean).join('\n')
+  const cc = (c: ProProject['configurations'][string], name: string): string[] => [optimizationFlag(c), ...(debugFlag(c) ? [debugFlag(c)!] : []), ...splitExtra(c.extraFlags, name).compile]
+  const ld = (c: ProProject['configurations'][string], name: string): string[] => splitExtra(c.extraFlags, name).link
   const cfgDefs = perCfg((c) => c.defines.map((d) => d))
   return `${HEADER}# Сборка:  cmake -S . -B build/cmake -G Ninja -DCMAKE_BUILD_TYPE=Debug
 #           cmake --build build/cmake

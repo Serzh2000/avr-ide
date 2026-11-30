@@ -93,3 +93,17 @@ test('niceTicks и formatTick', () => {
   assert.equal(formatTick(1500000), '1.5e6')
   assert.equal(formatTick(0), '0')
 })
+
+test('шаг меньше точности числа не зацикливает деления оси', () => {
+  const ticks = niceTicks(10000000000000000, 10000000000000002, 5)
+  assert.ok(ticks.length > 0 && ticks.length < 10)
+  assert.ok(ticks.every((value, i) => i === 0 || value > ticks[i - 1]))
+})
+
+test('снимок на паузе сохраняет данные и названия после вытеснения', () => {
+  const buffer = new PlotBuffer(2)
+  buffer.feed(['old:1', 'old:2'])
+  const snapshot = buffer.snapshot(2)
+  buffer.feed(['new:3', 'new:4', 'new:5'])
+  assert.deepEqual(snapshot, { rows: [[1], [2]], names: ['old'], start: 0, count: 2 })
+})

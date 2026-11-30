@@ -14,7 +14,7 @@ export const STARTER = {
 }
 
 /** Файл блоков в папке скетча. */
-export const BLOCKS_FILE = 'blocks.json'
+export { BLOCKS_FILE } from '../../../../shared/blocks-limits'
 export interface BlocksFile {
   version: 1
   workspace: unknown

@@ -92,6 +92,9 @@ export function findTool(tool: string, opts: FindOptions = {}): FoundTool | null
 
 /** Для имитаторов в тестах: .js/.mjs запускаются самим Electron/Node в режиме Node. */
 export function spawnSpec(toolPath: string, args: string[], execPath = process.execPath): { command: string; args: string[]; env: Record<string, string> } {
-  if (/\.(mjs|cjs|js)$/i.test(toolPath)) return { command: execPath, args: [toolPath, ...args], env: { ELECTRON_RUN_AS_NODE: '1' } }
+  if (/\.(mjs|cjs|js)$/i.test(toolPath)) {
+    const node = process.env['AVRIDE_E2E'] === '1' ? process.env['AVRIDE_E2E_NODE'] : undefined
+    return { command: node || execPath, args: [toolPath, ...args], env: node ? {} : { ELECTRON_RUN_AS_NODE: '1' } }
+  }
   return { command: toolPath, args, env: {} }
 }

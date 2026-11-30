@@ -30,15 +30,15 @@ export function archFlags(t: ProProject['target']): string[] {
   return f
 }
 
-const LINK_ONLY = /^(?:-Wl,|-l)/
+const LINK_ONLY = /^(?:-Wl,|-l|-static$)/
 const BOTH = /^(?:-m|-f(?:no-)?lto$)/
 
 /** Разделение пользовательских ключей: что идёт компилятору, а что — компоновщику. */
-export function splitExtra(extra: string[]): { compile: string[]; link: string[] } {
+export function splitExtra(extra: string[], configuration: string): { compile: string[]; link: string[] } {
   const compile: string[] = []
   const link: string[] = []
   for (const a of extra) {
-    if (!isSafeExtraFlag(a)) throw new Error(`Ключ «${a}» не разрешён. Уберите его из дополнительных ключей GCC.`)
+    if (!isSafeExtraFlag(a)) throw new Error(`Ключ GCC «${a}» не разрешён. Уберите его из настроек конфигурации «${configuration}».`)
     if (LINK_ONLY.test(a)) link.push(a)
     else { compile.push(a); if (BOTH.test(a)) link.push(a) }
   }
@@ -67,7 +67,7 @@ export function flagsFor(project: ProProject, configuration: string, deviceDefin
   if (!Object.hasOwn(project.configurations, configuration) || !cfg) throw new Error(`В проекте нет конфигурации «${configuration}».`)
   const defs: string[] = []
   for (const d of [...(deviceDefine ? [deviceDefine] : []), ...project.defines, ...cfg.defines]) if (d && !defs.includes(d)) defs.push(d)
-  const { compile, link } = splitExtra(cfg.extraFlags)
+  const { compile, link } = splitExtra(cfg.extraFlags, configuration)
   const g = debugFlag(cfg)
   const common = [optimizationFlag(cfg), ...(g ? [g] : []), '-ffunction-sections', '-fdata-sections', '-Wall', ...compile]
   return {
@@ -77,6 +77,6 @@ export function flagsFor(project: ProProject, configuration: string, deviceDefin
     c: ['-std=gnu11'],
     cpp: ['-std=gnu++17', '-fno-exceptions', '-fno-rtti', '-fno-threadsafe-statics'],
     asm: ['-x', 'assembler-with-cpp', ...(g ? [g] : [])],
-    link: ['--specs=nano.specs', '--specs=nosys.specs', '-static', '-Wl,--gc-sections', '-Wl,--print-memory-usage', ...link]
+    link: [...new Set(['--specs=nano.specs', '--specs=nosys.specs', '-static', '-Wl,--gc-sections', '-Wl,--print-memory-usage', ...link])]
   }
 }

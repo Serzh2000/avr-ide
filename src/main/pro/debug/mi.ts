@@ -143,4 +143,11 @@ export function frameOf(v: MiValue | undefined): MiFrame {
 }
 
 /** Экранирование аргумента команды MI в двойных кавычках. */
-export const miQuote = (s: string): string => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'
+export const miQuote = (s: string): string => {
+  assertMiLine(s)
+  return '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'
+}
+
+export function assertMiLine(value: string): void {
+  if (/[\r\n\0]/.test(value)) throw new Error('В команде отладчика нельзя использовать перевод строки или нулевой символ.')
+}

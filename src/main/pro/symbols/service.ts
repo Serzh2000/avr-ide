@@ -6,6 +6,8 @@ import { execFile } from 'child_process'
 import { statSync } from 'fs'
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'fs/promises'
 import { join } from 'path'
+import { checkedPath } from '../../files/safe-file'
+import { isInside } from '../../files/paths'
 import { ProjectIndex } from '../../../shared/pro/cindex/projectIndex'
 import { parseAsm, parseSource } from '../../../shared/pro/cindex/parse'
 import { guard, needRoot, UserError } from '../../files/ipc'
@@ -20,6 +22,20 @@ import type { BuildFs, CacheData } from './builder'
 import { completion, definitions, hover, references, renamePlan, signature, symLoc } from './queries'
 import type { TextSource } from './queries'
 import type { CursorReq, FormatResult, IndexStatus } from './types'
+
+function indexFs(root: string, sdk: string[]): BuildFs {
+  const path = async (p: string): Promise<string> => {
+    const base = [root, ...sdk].find((dir) => isInside(dir, p))
+    if (!base) throw new UserError('Файл за пределами проекта и пакета поддержки.')
+    if (base !== root) return checkedPath(supportDir(), p)
+    return checkedPath(base, p)
+  }
+  return {
+    async stat(p) { try { return await nodeFs.stat(await path(p)) } catch { return null } },
+    async read(p) { return nodeFs.read(await path(p)) },
+    async list(p) { return nodeFs.list(await path(p)) }
+  }
+}
 
 const nodeFs: BuildFs = {
   async stat(p) { try { const s = await stat(p); return s.isFile() ? { mtime: s.mtimeMs, size: s.size } : s.isDirectory() ? { mtime: s.mtimeMs, size: 0 } : null } catch { return null } },
@@ -109,7 +125,7 @@ export async function ensureIndex(readProject: ReadProject, opts: { configuratio
       s.status = { ...s.status, building: true }
       const r = await buildIndex({
         root, sources: pr.project.sources, includes: pr.project.includes, startupFile: pr.project.startupFile, defines,
-        extraIncludeDirs: supportIncludeDirs(pr.project), fs: nodeFs, cache: s.cache,
+        extraIncludeDirs: supportIncludeDirs(pr.project), fs: indexFs(root, supportIncludeDirs(pr.project)), cache: s.cache,
         overlay: new Map([...s.overlay].map(([k, v]) => [keyOf(k), v])), yieldFn: yieldLoop
       })
       s.ix.build(r.files)
@@ -159,12 +175,19 @@ function scheduleRebuild(readProject: ReadProject): void {
 }
 
 function textSource(s: State): TextSource {
+  const fs = indexFs(s.root, s.project ? supportIncludeDirs(s.project) : [])
+  const diskOf = (path: string): Promise<string | undefined> => fs.read(path).catch(() => undefined)
   return {
     all: () => s.ix.files.map((f) => ({ path: f.path, own: f.own })),
     read: async (path) => {
       const ov = s.overlay.get(keyOf(norm(path)))
       if (ov !== undefined) return ov
-      try { return await nodeFs.read(path) } catch { return undefined }
+      return diskOf(path)
+    },
+    snapshot: async (path) => {
+      const overlay = s.overlay.get(keyOf(norm(path)))
+      const disk = await diskOf(path)
+      return { text: overlay ?? disk, disk }
     }
   }
 }
@@ -223,7 +246,9 @@ export function registerSymbolsIpc(deps: { readProject: ReadProject }): void {
         const p = norm(String(a.path ?? ''))
         const known = need().ix.files.some((f) => keyOf(f.path) === keyOf(p))
         if (!known) throw new UserError('Файл не входит в индекс проекта.')
-        return nodeFs.read(p).then((text) => ({ text }))
+        const state = need()
+        if (norm(needRoot()) !== state.root) throw new UserError('Откройте индекс текущего проекта.')
+        return indexFs(state.root, state.project ? supportIncludeDirs(state.project) : []).read(p).then((text) => ({ text }))
       }
       case 'formatter': { const p = findClangFormat(); return Promise.resolve({ available: !!p, path: p }) }
       case 'format': {

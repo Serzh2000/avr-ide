@@ -1,3 +1,5 @@
+import { safeWatch } from '../../shared/pro/watch'
+import { checkedPath } from '../files/safe-file'
 // Прошивка, отладка и SWO Pro-режима: общая служба main (ST-Link, J-Link, CMSIS-DAP через OpenOCD; GDB/MI) и её IPC.
 // БЕЗОПАСНОСТЬ: запись во Flash происходит только по явным командам пользователя: pro:flash (кнопка «Прошить»), pro:erase (confirm=true),
 // pro:debug-load (confirm=true) и запись в память/регистры (confirm=true). Просто запуск отладки устройство не меняет.
@@ -15,8 +17,9 @@ import type { LaunchOptions } from './debug/provider'
 import { GdbError } from './debug/session'
 import { fieldValue, parseSvd } from './debug/svd'
 import type { SvdDevice } from './debug/svd'
-import { pickTarget, projectProgrammer, swoArgs } from './openocd/args'
-import { FlashFailure, noProbeError } from './openocd/logParse'
+import { selectProbe } from './openocd/probes'
+import { chipIdentityFor, pickTarget, projectProgrammer, swoArgs } from './openocd/args'
+import { ERR, FlashFailure, noProbeError } from './openocd/logParse'
 import type { FlashError, FlashSummary } from './openocd/logParse'
 import { OpenOcdProgrammer, freePort } from './openocd/programmer'
 import { startSwo } from './openocd/swo'
@@ -31,6 +34,7 @@ import { ArmGccBuildProvider } from './build/provider'
 import { parseProjectText, serializeProject } from './project/serialize'
 import { PROJECT_FILE } from './project/types'
 import { formatIssues } from './project/validate'
+import { ProbeLock, type ProbeOperation } from './probe-lock'
 
 async function readProjectFor(root: string): Promise<{ found: false } | { found: true; ok: true; project: ProProject } | { found: true; ok: false; error: string }> {
   const file = join(root, PROJECT_FILE)
@@ -61,9 +65,13 @@ async function hw<T>(fn: () => Promise<T>): Promise<CliResult<T>> {
 
 // ---------- файл прошивки ----------
 
-function findElf(ctx: ProjectContext): string | null {
+function buildProvider(): ArmGccBuildProvider | null {
   const provider = proRegistry.get('build')
-  return provider instanceof ArmGccBuildProvider ? provider.builtElf(ctx) : null
+  return provider instanceof ArmGccBuildProvider ? provider : null
+}
+
+async function findElf(ctx: ProjectContext): Promise<string | null> {
+  return await buildProvider()?.builtElf(ctx) ?? null
 }
 
 async function context(configuration: unknown): Promise<ProjectContext> {
@@ -77,10 +85,8 @@ async function context(configuration: unknown): Promise<ProjectContext> {
 }
 
 /** Выбранный программатор; без явного выбора — первый того типа, что записан в проекте (программатор другого типа сам не подставляется). */
-async function pickProbe(id: unknown, kind?: ProgrammerKind): Promise<Probe | null> {
-  const all = await programmer.listProbes()
-  if (typeof id === 'string' && id) return all.find((p) => p.id === id) ?? null
-  return kind ? (all.find((p) => p.kind === kind) ?? null) : (all[0] ?? null)
+async function pickProbe(id: unknown, kind: ProgrammerKind): Promise<Probe | null> {
+  return selectProbe(await programmer.listProbes(), kind, typeof id === 'string' && id ? id : undefined)
 }
 
 // ---------- прошивка ----------
@@ -88,11 +94,25 @@ async function pickProbe(id: unknown, kind?: ProgrammerKind): Promise<Probe | nu
 export interface FlashRequest { config: string; probeId?: string; verify?: boolean; reset?: boolean; speedKhz?: number; resetMode?: 'normal' | 'under-reset' }
 export type FlashOutcome = { ok: true; summary: FlashSummary; file: string } | { ok: false; error: FlashError }
 
-let busy: AbortController | null = null
+const probeLock = new ProbeLock()
 let session: DebugSession | null = null
+let sessionRevision = 0
+let debugContext: ProjectContext | null = null
 let swo: SwoHandle | null = null
-let swoStarting = false
-let svd: { key: string; dev: SvdDevice } | null = null
+let closeDebug: (() => Promise<void>) | null = null
+let closeSwo: ((reason: string) => Promise<void>) | null = null
+
+function reserve(kind: ProbeOperation) {
+  const reservation = probeLock.acquire(kind)
+  if (!reservation) throw new UserError('Программатор занят. Дождитесь окончания операции или остановите её.')
+  return reservation
+}
+
+function checkOperation(revision: number, signal: AbortSignal): void {
+  if (signal.aborted) throw new FlashFailure(ERR.cancelled)
+  if (openedProject().revision !== revision) throw new UserError('Проект сменился. Повторите действие.')
+}
+let svd: { revision: number; sessionId: string | undefined; dev: SvdDevice } | null = null
 
 const errOutcome = (e: unknown): { ok: false; error: FlashError } => {
   if (e instanceof FlashFailure) return { ok: false, error: e.detail }
@@ -100,70 +120,108 @@ const errOutcome = (e: unknown): { ok: false; error: FlashError } => {
 }
 
 export async function flashProject(req: FlashRequest): Promise<FlashOutcome> {
-  if (busy) throw new UserError('Уже выполняется другая операция с программатором.')
-  if (session) throw new UserError('Идёт отладка: остановите её перед прошивкой.')
-  if (swo) throw new UserError('Идёт приём SWO: остановите его перед прошивкой (программатор занят).')
-  const { revision } = openedProject()
-  const controller = new AbortController()
-  busy = controller
+  const reservation = reserve('flash')
+  const { signal } = reservation.controller
+  let image: Awaited<ReturnType<ArmGccBuildProvider['flashSnapshot']>> = null
   try {
+    const { revision } = openedProject()
     const ctx = await context(req.config)
     const missing: FlashOutcome = { ok: false, error: { kind: 'unknown', title: 'Нет собранной программы', hint: 'Соберите открытый проект в выбранной конфигурации и повторите прошивку.' } }
-    if (!findElf(ctx)) return missing
+    if (!await findElf(ctx)) return missing
+    checkOperation(revision, signal)
     const probe = await pickProbe(req.probeId, projectProgrammer(ctx.project))
+    checkOperation(revision, signal)
     if (!probe) return { ok: false, error: noProbeError(projectProgrammer(ctx.project)) }
-    if (openedProject().revision !== revision) throw new UserError('Проект сменился. Запустите прошивку заново.')
     const current = await context(req.config)
-    if (openedProject().revision !== revision || serializeProject(current.project) !== serializeProject(ctx.project)) return missing
-    const file = findElf(current)
-    if (!file) return missing
+    if (serializeProject(current.project) !== serializeProject(ctx.project)) return missing
+    image = await buildProvider()?.flashSnapshot(current) ?? null
+    checkOperation(revision, signal)
+    if (!image) return missing
     await programmer.flash(current, probe, {
-      file, verify: req.verify !== false, reset: req.reset !== false, speedKhz: req.speedKhz, resetMode: req.resetMode, signal: controller.signal,
+      file: image.snapshot, verify: req.verify !== false, reset: req.reset !== false, speedKhz: req.speedKhz, resetMode: req.resetMode, signal,
       onLog: (l) => send('pro:log', l), onPhase: (phase, label, fraction) => send('pro:flash-phase', { phase, label, fraction })
     })
-    return { ok: true, summary: programmer.lastSummary ?? { verified: false }, file }
-  } catch (e) { return errOutcome(e) } finally { if (busy === controller) busy = null }
+    return { ok: true, summary: programmer.lastSummary ?? { verified: false }, file: image.file }
+  } catch (e) { return errOutcome(e) } finally {
+    await image?.dispose().catch(() => undefined)
+    reservation.release()
+  }
 }
 
-export async function eraseChip(req: FlashRequest): Promise<FlashOutcome> {
-  if (busy) throw new UserError('Уже выполняется другая операция с программатором.')
-  if (session) throw new UserError('Идёт отладка: остановите её перед стиранием.')
-  if (swo) throw new UserError('Идёт приём SWO: остановите его перед стиранием (программатор занят).')
-  const ctx = await context(req.config)
-  const probe = await pickProbe(req.probeId, projectProgrammer(ctx.project))
-  if (!probe) return { ok: false, error: noProbeError(projectProgrammer(ctx.project)) }
-  busy = new AbortController()
+export async function eraseChip(req: FlashRequest, chip: string): Promise<FlashOutcome> {
+  const reservation = reserve('erase')
+  const { signal } = reservation.controller
   try {
-    await programmer.erase(ctx, probe, { mass: true, signal: busy.signal, onLog: (l) => send('pro:log', l) })
+    const { revision } = openedProject()
+    const ctx = await context(req.config)
+    checkOperation(revision, signal)
+    if (ctx.project.target.chip !== chip) throw new UserError('Контроллер проекта сменился. Повторите действие.')
+    const kind = projectProgrammer(ctx.project)
+    const probes = (await programmer.listProbes()).filter((p) => p.kind === kind && p.serial && p.serial === req.probeId)
+    checkOperation(revision, signal)
+    if (probes.length !== 1) return { ok: false, error: noProbeError(kind) }
+    const current = await context(req.config)
+    checkOperation(revision, signal)
+    if (serializeProject(current.project) !== serializeProject(ctx.project)) throw new UserError('Настройки проекта сменились.')
+    const [probe] = probes
+    await programmer.erase(ctx, probe, { mass: true, speedKhz: req.speedKhz, resetMode: req.resetMode, signal, onLog: (l) => send('pro:log', l) })
     return { ok: true, summary: { verified: false }, file: '' }
-  } catch (e) { return errOutcome(e) } finally { busy = null }
+  } catch (e) { return errOutcome(e) } finally { reservation.release() }
 }
 
 // ---------- отладка ----------
 
-async function debugStart(req: FlashRequest & { stopAtMain?: boolean }): Promise<{ ok: true; elf: string; id: string } | { ok: false; error: FlashError }> {
-  if (busy || session) throw new UserError('Отладка уже запущена или идёт другая операция.')
-  if (swo) throw new UserError('Идёт приём SWO: остановите его перед запуском отладки (программатор занят).')
-  const ctx = await context(req.config)
-  const elf = findElf(ctx)
-  if (!elf) return { ok: false, error: { kind: 'unknown', title: 'Нет собранной программы', hint: 'Соберите проект в конфигурации Debug (кнопка «Собрать»): для отладки нужен .elf.' } }
-  const probe = await pickProbe(req.probeId, projectProgrammer(ctx.project))
-  if (!probe) return { ok: false, error: noProbeError(projectProgrammer(ctx.project)) }
-  busy = new AbortController()
+async function debugStart(req: FlashRequest & { stopAtMain?: boolean }): Promise<{ ok: true; elf: string; id: string; state: ReturnType<DebugSession['state']> } | { ok: false; error: FlashError }> {
+  const reservation = reserve('debug')
+  const { signal } = reservation.controller
+  let image: Awaited<ReturnType<ArmGccBuildProvider['flashSnapshot']>> = null
+  let retained = false
   try {
-    const opts: LaunchOptions = { elf, speedKhz: req.speedKhz, resetMode: req.resetMode, stopAtMain: req.stopAtMain, onLog: (l) => send('pro:log', l), signal: busy.signal }
+    const { revision } = openedProject()
+    const ctx = await context(req.config)
+    image = await buildProvider()?.flashSnapshot(ctx) ?? null
+    checkOperation(revision, signal)
+    if (!image) return { ok: false, error: { kind: 'unknown', title: 'Нет собранной программы', hint: 'Соберите проект в конфигурации Debug (кнопка «Собрать»): для отладки нужен .elf.' } }
+    const probe = await pickProbe(req.probeId, projectProgrammer(ctx.project))
+    checkOperation(revision, signal)
+    if (!probe) return { ok: false, error: noProbeError(projectProgrammer(ctx.project)) }
+    const opts: LaunchOptions = { elf: image.snapshot, speedKhz: req.speedKhz, resetMode: req.resetMode, stopAtMain: req.stopAtMain, onLog: (l) => send('pro:log', l), signal }
     const s = await debugProvider.launch(ctx, probe, opts)
+    try { checkOperation(revision, signal) } catch (e) {
+      await s.stop().catch(() => undefined)
+      throw e
+    }
+    if (s.state() === 'exited') { await s.stop(); throw new UserError('Отладчик завершился при запуске.') }
     session = s
+    sessionRevision = revision
+    debugContext = ctx
+    svd = null
+    retained = true
+    closeDebug = async () => {
+      if (session !== s) return
+      session = null
+      debugContext = null
+      svd = null
+      try {
+        await s.stop().catch(() => undefined)
+        await image?.dispose().catch(() => undefined)
+      } finally { closeDebug = null; reservation.release() }
+    }
     s.onEvent((e: DebugEvent) => {
-      send('pro:debug-event', e)
-      if (e.state === 'exited' && session === s) { session = null; void s.stop().catch(() => undefined) }
+      send('pro:debug-event', { ...e, id: s.id })
+      if (e.state === 'exited' && session === s) void closeDebug?.()
     })
     s.onLog((l) => send('pro:log', l))
-    return { ok: true, elf, id: s.id }
-  } catch (e) { return errOutcome(e) } finally { busy = null }
+    return { ok: true, elf: image.file, id: s.id, state: s.state() }
+  } catch (e) { return errOutcome(e) } finally {
+    if (!retained) {
+      await image?.dispose().catch(() => undefined)
+      reservation.release()
+    }
+  }
 }
 
-const need = (): DebugSession => { if (!session) throw new UserError('Отладка не запущена.'); return session }
+const need = (): DebugSession => { if (!session || openedProject().revision !== sessionRevision) throw new UserError('Для этого проекта отладка не запущена.'); return session }
 const int = (v: unknown, what: string, min = 0, max = 0xffffffff): number => {
   if (typeof v !== 'number' || !Number.isInteger(v) || v < min || v > max) throw new UserError(`Неверное значение: ${what}.`)
   return v
@@ -180,6 +238,7 @@ export type DebugCmd =
 
 async function debugCmd(cmd: unknown, a: Record<string, unknown>): Promise<unknown> {
   const s = need()
+  if (a['id'] !== undefined && a['id'] !== s.id) throw new UserError('Сеанс отладки сменился.')
   switch (cmd as DebugCmd) {
     case 'resume': await s.resume(); return null
     case 'pause': await s.pause(); return null
@@ -189,16 +248,23 @@ async function debugCmd(cmd: unknown, a: Record<string, unknown>): Promise<unkno
     case 'state': return s.state()
     case 'setBreakpoint': return s.setBreakpoint(text(a['file'], 'файл', 1000), int(a['line'], 'строка', 1, 10_000_000), a['condition'] ? { condition: text(a['condition'], 'условие') } : undefined)
     case 'setFunctionBreakpoint': return s.setFunctionBreakpoint(text(a['name'], 'функция', 200), a['condition'] ? { condition: text(a['condition'], 'условие') } : undefined)
-    case 'removeBreakpoint': await s.removeBreakpoint(int(a['id'], 'номер точки', 1, 1_000_000)); return null
+    case 'removeBreakpoint':
+      if (a['sessionId'] !== s.id) throw new UserError('Сеанс отладки сменился.')
+      await s.removeBreakpoint(int(a['breakpointId'], 'номер точки', 1, 1_000_000)); return null
     case 'listBreakpoints': return s.listBreakpoints()
     case 'stack': return s.stack()
     case 'selectFrame': await s.selectFrame(int(a['index'], 'кадр', 0, 1000)); return null
     case 'locals': return s.locals()
-    case 'evaluate': return s.evaluate(text(a['expr'], 'выражение'))
+    case 'evaluate': {
+      const expr = text(a['expr'], 'выражение')
+      if (!safeWatch(expr) || a['id'] !== s.id || s.state() !== 'stopped') throw new UserError('Введите имя переменной или её поля при остановленной программе.')
+      return s.evaluate(expr)
+    }
     case 'registers': return s.readRegisters()
     case 'readMemory': return Array.from(await s.readMemory(int(a['address'], 'адрес'), int(a['length'], 'длина', 1, 65536)))
     case 'disassemble': return s.disassemble(a['address'] === null || a['address'] === undefined ? null : int(a['address'], 'адрес'), int(a['count'], 'число строк', 1, 200))
     case 'writeMemory': {
+      if (s.state() !== 'stopped') throw new UserError('Сначала остановите программу.')
       if (a['confirm'] !== true) throw new UserError('Запись в память устройства нужно подтвердить.')
       const bytes = a['bytes']
       if (!Array.isArray(bytes) || !bytes.length || bytes.length > 1024 || bytes.some((b) => !Number.isInteger(b) || b < 0 || b > 255)) throw new UserError('Неверные данные для записи.')
@@ -207,6 +273,14 @@ async function debugCmd(cmd: unknown, a: Record<string, unknown>): Promise<unkno
     }
     case 'loadProgram':
       if (a['confirm'] !== true) throw new UserError('Загрузку программы в устройство нужно подтвердить.')
+      if (!debugContext || s.state() !== 'stopped') throw new UserError('Сначала остановите программу.')
+      const chip = chipIdentityFor(debugContext.project)
+      const code = Buffer.from(await s.readMemory(chip.idAddress, 4))
+      const size = Buffer.from(await s.readMemory(chip.sizeAddress, 2))
+      if (code.length !== 4 || size.length !== 2 || (code.readUInt32LE() & 0xfff) !== chip.devId ||
+          size.readUInt16LE() !== chip.flashKB || need() !== s || s.state() !== 'stopped') {
+        throw new UserError('Подключён другой контроллер или его не удалось проверить. Запись Flash остановлена.')
+      }
       await s.loadProgram()
       return null
     default: throw new UserError('Неизвестная команда отладчика.')
@@ -214,9 +288,8 @@ async function debugCmd(cmd: unknown, a: Record<string, unknown>): Promise<unkno
 }
 
 export async function stopDebug(): Promise<void> {
-  const s = session
-  session = null
-  if (s) await s.stop().catch(() => undefined)
+  if (closeDebug) await closeDebug()
+  else if (probeLock.current?.kind === 'debug') probeLock.current.controller.abort()
   send('pro:debug-event', { state: 'exited', reason: 'stopped' } satisfies DebugEvent)
 }
 
@@ -226,34 +299,51 @@ export interface SwoRequest { config: string; probeId?: string; traceClockHz: nu
 export type SwoOutcome = { ok: true } | { ok: false; error: FlashError }
 
 async function swoStart(req: SwoRequest): Promise<SwoOutcome> {
-  if (swo || swoStarting) throw new UserError('Приём SWO уже запущен.')
-  if (busy || session) throw new UserError('Программатор занят прошивкой или отладкой: дождитесь окончания и повторите.')
-  const ctx = await context(req.config)
-  const probe = await pickProbe(req.probeId, projectProgrammer(ctx.project))
-  if (!probe) return { ok: false, error: noProbeError(projectProgrammer(ctx.project)) }
-  swoStarting = true
+  const reservation = reserve('swo')
+  const { signal } = reservation.controller
+  let retained = false
   try {
+    const { revision } = openedProject()
+    const ctx = await context(req.config)
+    checkOperation(revision, signal)
+    const probe = await pickProbe(req.probeId, projectProgrammer(ctx.project))
+    checkOperation(revision, signal)
+    if (!probe) return { ok: false, error: noProbeError(projectProgrammer(ctx.project)) }
     const { exe, base, kind, probe: pr } = await programmer.prepare(ctx, probe, { speedKhz: req.speedKhz })
     const port = await freePort()
+    checkOperation(revision, signal)
     const args = swoArgs(base, { port, traceClockHz: req.traceClockHz, swoHz: req.swoHz })
     send('pro:log', `> openocd ${args.join(' ')}`)
-    swo = await startSwo({
-      exe, args, port,
+    const handle = await startSwo({
+      exe, args, port, signal,
       explain: (log) => programmer.explain(log, kind, pr),
       onLog: (l) => send('pro:log', l),
       onData: (c) => send('pro:swo-data', c),
-      onEnd: (reason) => { swo = null; send('pro:swo-state', { running: false, reason }) }
+      onEnd: (reason) => { if (swo === handle) void closeSwo?.(reason) }
     })
+    try { checkOperation(revision, signal) } catch (e) {
+      await handle.stop().catch(() => undefined)
+      throw e
+    }
+    swo = handle
+    retained = true
+    closeSwo = async (reason) => {
+      if (swo !== handle) return
+      swo = null
+      try { await handle.stop().catch(() => undefined) } finally {
+        closeSwo = null
+        reservation.release()
+        send('pro:swo-state', { running: false, reason })
+      }
+    }
     send('pro:swo-state', { running: true })
     return { ok: true }
-  } catch (e) { return errOutcome(e) } finally { swoStarting = false }
+  } catch (e) { return errOutcome(e) } finally { if (!retained) reservation.release() }
 }
 
 export async function swoStop(): Promise<void> {
-  const s = swo
-  swo = null
-  if (s) await s.stop().catch(() => undefined)
-  send('pro:swo-state', { running: false, reason: 'stopped' })
+  if (closeSwo) await closeSwo('stopped')
+  else if (probeLock.current?.kind === 'swo') probeLock.current.controller.abort()
 }
 
 // ---------- SVD ----------
@@ -270,11 +360,11 @@ function svdName(project: ProProject): string | null {
 }
 
 async function svdInfo(configuration: unknown): Promise<SvdInfo | null> {
-  const ctx = await context(configuration)
+  const ctx = session && sessionRevision === openedProject().revision && debugContext ? debugContext : await context(configuration)
   const name = svdName(ctx.project)
   if (!name) return null
   if (!/^[\w./-]+\.svd$/i.test(name) || name.includes('..')) throw new UserError('Недопустимое имя файла SVD.')
-  const local = join(ctx.root, name)
+  const local = await checkedPath(ctx.root, join(ctx.root, name))
   if (existsSync(local) && !/^stm32\w+\//i.test(name)) return { file: local, url: '', cached: true }
   const cached = join(svdDir(), basename(name))
   return { file: cached, url: SVD_BASE + name, cached: existsSync(cached) }
@@ -296,15 +386,18 @@ async function svdDownload(configuration: unknown): Promise<SvdInfo> {
 export interface SvdPeripheralBrief { name: string; base: number; description?: string; registers: number }
 
 async function svdLoad(configuration: unknown): Promise<SvdPeripheralBrief[]> {
+  const { revision } = openedProject()
+  const sessionId = session?.id
   const info = await svdInfo(configuration)
   if (!info || !info.cached) throw new UserError('Файл SVD не скачан.')
   const dev = parseSvd(await readFile(info.file, 'utf8'))
-  svd = { key: info.file, dev }
+  if (revision !== openedProject().revision || sessionId !== session?.id) throw new UserError('Проект или сеанс отладки сменился.')
+  svd = { revision, sessionId, dev }
   return dev.peripherals.map((p) => ({ name: p.name, base: p.base, description: p.description, registers: p.registers.length }))
 }
 
 function svdPeripheral(name: unknown): unknown {
-  if (!svd) throw new UserError('SVD не загружен.')
+  if (!svd || svd.revision !== openedProject().revision || svd.sessionId !== session?.id) throw new UserError('Загрузите описание SVD для текущей платы.')
   const p = svd.dev.peripherals.find((x) => x.name === name)
   if (!p) throw new UserError('Нет такой периферии в SVD.')
   return p
@@ -356,10 +449,19 @@ export function registerHardwareIpc(): void {
   }))
 
   ipcMain.handle('pro:flash', (_e, req: unknown) => hw(async () => flashProject(normReq(req))))
-  ipcMain.handle('pro:cancel', () => ok(!!busy && (busy.abort(), true)))
-  ipcMain.handle('pro:erase', (_e, req: unknown, confirm: unknown) => hw(async () => {
+  ipcMain.handle('pro:cancel', () => {
+    const running = probeLock.current
+    if (!running || closeDebug || closeSwo) return ok(false)
+    running.controller.abort()
+    return ok(true)
+  })
+  ipcMain.handle('pro:erase', (_e, req: unknown, confirm: unknown, revision: unknown, chip: unknown) => hw(async () => {
     if (confirm !== true) throw new UserError('Стирание всей памяти нужно подтвердить.')
-    return eraseChip(normReq(req))
+    if (openedProject().revision !== revision) throw new UserError('Проект сменился. Повторите действие.')
+    const request = normReq(req)
+    if (!request.probeId) throw new UserError('Выберите программатор с серийным номером.')
+    if (typeof chip !== 'string') throw new UserError('Не выбран контроллер.')
+    return eraseChip(request, chip)
   }))
 
   ipcMain.handle('pro:debug-start', (_e, req: unknown) => hw(async () => debugStart(normReq(req))))
@@ -395,7 +497,7 @@ export function registerHardwareIpc(): void {
   ipcMain.handle('pro:svd-field', (_e, reg: unknown, off: unknown, width: unknown) => hw(async () => fieldValue(int(reg, 'значение'), { bitOffset: int(off, 'бит', 0, 31), bitWidth: int(width, 'ширина', 1, 32) })))
   ipcMain.handle('pro:target-info', (_e, config: unknown) => hw(async () => {
     const ctx = await context(config)
-    return { openocdTarget: pickTarget(ctx.project), chip: ctx.project.target.chip, elf: findElf(ctx), programmer: projectProgrammer(ctx.project), sysclkHz: ctx.project.target.clock?.sysclkHz ?? null }
+    return { openocdTarget: pickTarget(ctx.project), chip: ctx.project.target.chip, elf: await findElf(ctx), programmer: projectProgrammer(ctx.project), sysclkHz: ctx.project.target.clock?.sysclkHz ?? null }
   }))
 }
 

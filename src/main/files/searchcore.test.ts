@@ -1,6 +1,28 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { startSearchTask } from './search-task'
 import { buildMatcher, findInText, hasBinaryExt, isDangerousRegex, looksBinary, replaceInText, skipEntry } from './searchcore'
+
+test('worker возвращает совпадения и заменяет только подтверждённые диапазоны', async () => {
+  const deadline = Date.now() + 5000
+  const task = startSearchTask(new URL('./search-worker.ts', import.meta.url), deadline)
+  try {
+    const result = await task.run({ text: 'a1 a2', re: /a(\d)/g, limit: 1, deadline, regex: true })
+    assert.equal(result?.truncated, true)
+    assert.deepEqual(await task.run({ text: 'a1 a2', re: /a(\d)/g, matches: result!.matches, replacement: 'b$1', regex: true }), { text: 'b1 a2', count: 1 })
+  } finally { task.close() }
+})
+
+test('дедлайн родителя возвращает управление, пока matcher ещё занят', async () => {
+  const module = new URL('data:text/javascript,' + encodeURIComponent(
+    'import { parentPort } from "node:worker_threads"; parentPort.on("message", () => { for (;;) {} })'
+  ))
+  const deadline = Date.now() + 600
+  const task = startSearchTask(module, deadline)
+  try {
+    assert.equal(await task.run({ text: 'x', re: /x/g, limit: 1, deadline, regex: true }), null)
+  } finally { task.close() }
+})
 
 const opt = (o: Partial<{ caseSensitive: boolean; wholeWord: boolean; regex: boolean }> = {}) => ({ caseSensitive: false, wholeWord: false, regex: false, ...o })
 const re = (q: string, o = opt()): RegExp => {
@@ -45,9 +67,10 @@ test('защита от катастрофических регулярок', ()
   assert.equal(m.ok, false)
 })
 
-test('сверхдлинные строки режутся, время ограничено', () => {
+test('длинные строки ищутся целиком без regex, время ограничено', () => {
   const long = 'a'.repeat(100000) + 'needle'
-  assert.equal(findInText(long, re('needle'), 10).matches.length, 0)
+  assert.equal(findInText(long, re('needle'), 10).matches.length, 1)
+  assert.deepEqual(findInText(long, re('needle'), 10, Infinity, true), { matches: [], truncated: true })
   assert.equal(findInText('needle\n'.repeat(1000), re('needle'), 10, Date.now() - 1).truncated, true)
   const lim = findInText('x\n'.repeat(50), re('x'), 5)
   assert.equal(lim.matches.length, 5)
@@ -81,4 +104,12 @@ test('бинарные файлы и пропускаемые имена', () =>
   assert.ok(hasBinaryExt('a.PNG') && hasBinaryExt('fw.bin') && !hasBinaryExt('a.ino') && !hasBinaryExt('Makefile'))
   assert.ok(skipEntry('.git', true) && skipEntry('node_modules', true) && skipEntry('.hidden.txt', false))
   assert.ok(!skipEntry('data', true) && !skipEntry('Blink.ino', false))
+})
+
+test('замена использует только показанные диапазоны, включая конец длинной строки', () => {
+  const src = 'X' + ' '.repeat(2100) + 'X X'
+  const matcher = re('X')
+  const { matches } = findInText(src, matcher, 2)
+  assert.deepEqual(matches.map((m) => m.col), [1, 2102])
+  assert.deepEqual(replaceInText(src, matcher, 'Y', false, matches), { text: 'Y' + ' '.repeat(2100) + 'Y X', count: 2 })
 })

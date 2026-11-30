@@ -1,7 +1,7 @@
 // «Вставить в скетч»: добавляет в .ino подключение сгенерированного заголовка страницы (ESPUI: ui_generated.h,
 // веб-дизайнер: web_generated.h) и вызовы запуска/обновления страницы в setup() и loop().
 // Идемпотентно: повторный вызов ничего не дублирует. Чистые функции (тестируются без IDE).
-import { maskCode, parseSketch } from './parse'
+import { maskCode, maskInactiveCode, parseSketch } from './parse'
 import type { SketchFunc, SketchInfo } from './parse'
 
 /** Какой конструктор: ESPUI («ui») или веб-дизайнер («web»). */
@@ -62,9 +62,12 @@ export interface IntegrationPlan {
   warnings: string[]
   /** В скетче уже подключена страница другого конструктора: два веб-сервера на порту 80 одновременно не работают. */
   conflict?: { with: PageKind; message: string }
+  error?: string
+  edits?: readonly Edit[]
 }
 
 export interface PlanOptions {
+  platform?: Parameters<typeof parseSketch>[1]
   /** Убрать подключение другой страницы (include и вызовы), если оно есть. */
   replaceOther?: boolean
 }
@@ -79,6 +82,7 @@ interface Edit {
 export const eol = (code: string): string => (code.includes('\r\n') ? '\r\n' : '\n')
 
 function lineStartOf(code: string, off: number): number {
+  if (off <= 0) return 0
   const i = code.lastIndexOf('\n', off - 1)
   return i < 0 ? 0 : i + 1
 }
@@ -94,6 +98,25 @@ export function hasCall(masked: string, name: string): boolean {
   return new RegExp(`\\b${name}\\s*\\(\\s*\\)`).test(masked)
 }
 
+/** Путь от каталога скетча до заголовка рядом с главным файлом. */
+export function isPageInclude(header: string, kind: PageKind): boolean {
+  if (/^(?:[/\\]|[a-z]:)/i.test(header)) return false
+  const parts: string[] = []
+  for (const part of header.split(/[/\\]/)) {
+    if (part === '..' && parts.at(-1) && parts.at(-1) !== '..') parts.pop()
+    else if (part && part !== '.') parts.push(part)
+  }
+  return parts.length === 1 && parts[0] === PAGE_SPECS[kind].header
+}
+
+export function localPageReference(code: string, kind: PageKind): number | null {
+  const spec = PAGE_SPECS[kind]
+  const include = parseSketch(code).includes.find((i) => isPageInclude(i.header, kind))
+  if (include) return include.line
+  const hit = new RegExp(`\\b(?:${spec.setupCall}|${spec.loopCall})\\s*\\(\\s*\\)\\s*;`).exec(maskInactiveCode(code))
+  return hit ? code.slice(0, hit.index).split('\n').length : null
+}
+
 /** Где вставлять новую строку-объявление/include: после всех #include, переменных и пинов, что стоят выше setup(). */
 function afterDeclsOffset(code: string, info: SketchInfo): { at: number; hadDecls: boolean } {
   const limit = info.setup ? info.setup.offset : code.length
@@ -103,16 +126,40 @@ function afterDeclsOffset(code: string, info: SketchInfo): { at: number; hadDecl
   for (const p of info.pins) if (p.offset < limit) end = Math.max(end, p.endOffset)
   if (end < 0) return { at: 0, hadDecls: false }
   const nlPos = code.indexOf('\n', end)
-  return { at: nlPos < 0 ? code.length : nlPos + 1, hadDecls: true }
+  let candidate = nlPos < 0 ? code.length : nlPos + 1
+  // Пробелы в маске включают целые комментарии. Граница перед следующим токеном остаётся снаружи комментария.
+  if (code.slice(end, candidate).includes('/*')) {
+    const next = maskCode(code).slice(candidate).search(/\S/)
+    if (next < 0) candidate = code.length
+    else {
+      const token = candidate + next
+      const line = lineStartOf(code, token)
+      candidate = /\S/.test(code.slice(line, token)) ? token : line
+    }
+  }
+  const masked = maskCode(code)
+  let depth = 0
+  let outerStart = 0
+  for (const match of masked.matchAll(/^[ \t]*#[ \t]*(if|ifdef|ifndef|endif)\b[^\r\n]*(?:\r?\n|$)/gm)) {
+    const off = match.index!
+    if (off >= limit) break
+    if (off >= candidate && depth === 0) return { at: candidate, hadDecls: true }
+    if (match[1] !== 'endif') {
+      if (depth++ === 0) outerStart = off
+    } else if (depth > 0 && --depth === 0 && off >= candidate) {
+      return { at: off + match[0].length, hadDecls: true }
+    }
+  }
+  return { at: depth ? outerStart : candidate, hadDecls: true }
 }
 
 /** Удалить строку целиком (вместе с переводом строки), если на ней только вырезаемое; иначе — только сам участок. */
-function removeSpan(code: string, masked: string, start: number, end: number): Edit {
+function removeSpan(code: string, start: number, end: number): Edit {
   const ls = lineStartOf(code, start)
   const nl = code.indexOf('\n', end)
   const le = nl < 0 ? code.length : nl
-  const before = masked.slice(ls, start)
-  const after = masked.slice(end, le)
+  const before = code.slice(ls, start)
+  const after = code.slice(end, le)
   if (/^[ \t]*$/.test(before) && /^[ \t\r]*$/.test(after)) return { offset: ls, end: nl < 0 ? le : le + 1, text: '' }
   return { offset: start, end, text: '' }
 }
@@ -121,24 +168,45 @@ export function planIntegration(code: string, kind: PageKind = 'ui', opts: PlanO
   const spec = PAGE_SPECS[kind]
   const other = PAGE_SPECS[otherKind(kind)]
   const includeLine = includeLineOf(kind)
-  const info = parseSketch(code)
-  const masked = maskCode(code)
+  const info = parseSketch(code, opts.platform)
+  const masked = maskInactiveCode(code, false, undefined, opts.platform)
   const nl = eol(code)
   const edits: Edit[] = []
   const changes: string[] = []
   const already: string[] = []
   const warnings: string[] = []
   let conflict: IntegrationPlan['conflict']
+  const blocked = (error: string): IntegrationPlan => ({ code, changed: false, changes: [], already, warnings, error })
+  if (info.ambiguousEntrypoints) return blocked('Найдено несколько вариантов setup() или loop(). Оставьте одну рабочую пару или подключите страницу вручную.')
+  const definite = maskInactiveCode(code, true, undefined, opts.platform)
+  if ([info.setup, info.loop].some((fn) => fn && definite[fn.bodyOpen] !== '{')) {
+    return blocked('setup() или loop() находятся в условной ветке. Подключите страницу вручную в нужной ветке.')
+  }
+  if (info.includes.some((i) => isPageInclude(i.header, kind) && definite[i.offset] !== '#')) {
+    return blocked(`Заголовок ${spec.header} подключён в условной ветке. Проверьте подключение страницы вручную.`)
+  }
+  for (const [fn, name] of [[info.setup, spec.setupCall], [info.loop, spec.loopCall]] as const) {
+    if (fn && hasCall(masked.slice(fn.bodyOpen + 1, fn.bodyClose), name) &&
+      !hasCall(definite.slice(fn.bodyOpen + 1, fn.bodyClose), name)) {
+      return blocked(`Вызов ${name}() находится в условной ветке. Проверьте подключение страницы вручную.`)
+    }
+  }
 
   // 0) Вторая страница в том же скетче: ESPUI и веб-дизайнер поднимают свой веб-сервер на порту 80 — одновременно нельзя
-  const otherInc = info.includes.filter((i) => i.header === other.header)
-  if (otherInc.length || hasCall(masked, other.setupCall)) {
+  const otherInc = info.includes.filter((i) => isPageInclude(i.header, other.kind))
+  if (otherInc.length || hasCall(masked, other.setupCall) || hasCall(masked, other.loopCall)) {
     if (opts.replaceOther) {
-      for (const i of otherInc) edits.push(removeSpan(code, masked, i.offset, i.endOffset))
+      for (const i of otherInc) edits.push(removeSpan(code, i.offset, i.tokenEnd ?? i.endOffset))
       for (const name of [other.setupCall, other.loopCall]) {
         const re = new RegExp(`\\b${name}\\s*\\(\\s*\\)\\s*;`, 'g')
         let m: RegExpExecArray | null
-        while ((m = re.exec(masked))) edits.push(removeSpan(code, masked, m.index, m.index + m[0].length))
+        while ((m = re.exec(masked))) {
+          const before = masked.slice(0, m.index).trimEnd()
+          const end = m.index + m[0].length
+          if (!before || /[;{}]$/.test(before)) edits.push(removeSpan(code, m.index, end))
+          else if (/\)$|\b(?:else|do)$/.test(before)) edits.push({ offset: m.index, end, text: ';' })
+          else return blocked(`Вызов ${name}() входит в другой оператор. Уберите подключение прежней страницы вручную.`)
+        }
       }
       changes.push(`Будет убрано подключение ${other.title}: строка ${other.header} и вызовы ${other.setupCall}() / ${other.loopCall}()`)
     } else {
@@ -151,12 +219,12 @@ export function planIntegration(code: string, kind: PageKind = 'ui', opts: PlanO
   }
 
   // 1) #include — после всех объявлений переменных/пинов/других #include, которые стоят выше setup()
-  const hasInclude = info.includes.some((i) => i.header === spec.header)
+  const hasInclude = info.includes.some((i) => isPageInclude(i.header, kind))
   if (hasInclude) already.push(`${includeLine} уже есть в скетче`)
   else {
     const { at, hadDecls } = afterDeclsOffset(code, info)
     let text = `${includeLine}  // ${spec.includeComment}${nl}`
-    if (at === code.length && !code.endsWith('\n') && code.length > 0) text = nl + text
+    if (at > 0 && code[at - 1] !== '\n') text = nl + text
     if (hadDecls && at < code.length && code[at] !== '\r' && code[at] !== '\n') text += nl
     edits.push({ offset: at, text })
     const lineNo = code.slice(0, at).split('\n').length
@@ -202,9 +270,10 @@ export function planIntegration(code: string, kind: PageKind = 'ui', opts: PlanO
     }
   }
 
-  if (hasCall(masked, spec.setupCall)) already.push(`Вызов ${spec.setupCall}() уже есть`)
+  const inBody = (fn: SketchFunc | null, call: string): boolean => !!fn && hasCall(masked.slice(fn.bodyOpen + 1, fn.bodyClose), call)
+  if (inBody(info.setup, spec.setupCall)) already.push(`Вызов ${spec.setupCall}() уже есть`)
   else addCall(info.setup, spec.setupCall, 'end', 'setup')
-  if (hasCall(masked, spec.loopCall)) already.push(`Вызов ${spec.loopCall}() уже есть`)
+  if (inBody(info.loop, spec.loopCall)) already.push(`Вызов ${spec.loopCall}() уже есть`)
   else addCall(info.loop, spec.loopCall, 'start', 'loop')
 
   // При конфликте без согласия на замену скетч не меняем — только предупреждаем
@@ -213,7 +282,10 @@ export function planIntegration(code: string, kind: PageKind = 'ui', opts: PlanO
   edits.sort((a, b) => b.offset - a.offset)
   let out = code
   for (const e of edits) out = out.slice(0, e.offset) + e.text + out.slice(e.end ?? e.offset)
-  return { code: out, changed: out !== code, changes, already, warnings }
+  if (!parseSketch(out, opts.platform).includes.some((entry) => isPageInclude(entry.header, kind))) {
+    return blocked('Не удалось найти место для подключения страницы. Добавьте заголовок вручную.')
+  }
+  return { code: out, changed: out !== code, changes, already, warnings, edits }
 }
 
 export type VarCType = 'bool' | 'int' | 'float' | 'String'
@@ -250,7 +322,7 @@ export function planDeclareVariable(code: string, name: string, type: VarCType, 
     }
   }
   const limit = info.setup ? info.setup.offset : code.length
-  const pageInc = info.includes.find((i) => (i.header === PAGE_SPECS.ui.header || i.header === PAGE_SPECS.web.header) && i.offset < limit)
+  const pageInc = info.includes.find((i) => (isPageInclude(i.header, 'ui') || isPageInclude(i.header, 'web')) && i.offset < limit)
   const decl = declarationLine(name, type, init)
   let at: number
   let text = decl + nl
@@ -311,6 +383,55 @@ export interface DiffLine {
   newNo?: number
 }
 
+/** Сравниваем только строки, затронутые известными правками. */
+export function integrationDiff(source: string, plan: IntegrationPlan): DiffLine[] {
+  if (!plan.changed || !plan.edits?.length) return []
+  const groups: { start: number; end: number; edits: Edit[] }[] = []
+  const asc = [...plan.edits].reverse()
+  for (const edit of asc) {
+    const start = lineStartOf(source, edit.offset)
+    const end = edit.end ?? edit.offset
+    const boundary = end > start && source[end - 1] === '\n' && end !== edit.offset
+    const newline = source.indexOf('\n', end)
+    const stop = boundary || (start === end && edit.text.endsWith('\n'))
+      ? end : newline < 0 ? source.length : newline + 1
+    const last = groups.at(-1)
+    if (last && start <= last.end) { last.end = Math.max(last.end, stop); last.edits.push(edit) }
+    else groups.push({ start, end: stop, edits: [edit] })
+  }
+  const lines: DiffLine[] = []
+  const add = (part: string, kind: DiffLine['kind']): void => {
+    if (!part) return
+    for (const text of part.replace(/\r?\n$/, '').split(/\r?\n/)) lines.push({ kind, text })
+  }
+  let previous = 0
+  for (const group of groups) {
+    add(source.slice(previous, group.start), 'same')
+    const old = source.slice(group.start, group.end)
+    let next = old
+    for (const edit of group.edits.reverse()) {
+      next = next.slice(0, edit.offset - group.start) + edit.text + next.slice((edit.end ?? edit.offset) - group.start)
+    }
+    if (!old || !next) { add(old, 'del'); add(next, 'add') }
+    else {
+      const before = old.replace(/\r?\n$/, '').split(/\r?\n/)
+      const after = next.replace(/\r?\n$/, '').split(/\r?\n/)
+      let prefix = 0
+      let oldEnd = before.length
+      let newEnd = after.length
+      while (prefix < oldEnd && prefix < newEnd && before[prefix] === after[prefix]) prefix++
+      while (oldEnd > prefix && newEnd > prefix && before[oldEnd - 1] === after[newEnd - 1]) { oldEnd--; newEnd-- }
+      for (const text of before.slice(0, prefix)) lines.push({ kind: 'same', text })
+      for (const text of before.slice(prefix, oldEnd)) lines.push({ kind: 'del', text })
+      for (const text of after.slice(prefix, newEnd)) lines.push({ kind: 'add', text })
+      for (const text of before.slice(oldEnd)) lines.push({ kind: 'same', text })
+    }
+    previous = group.end
+  }
+  add(source.slice(previous), 'same')
+  return lines
+}
+
 export function lineDiff(a: string, b: string): DiffLine[] {
   const x = a.split(/\r?\n/)
   const y = b.split(/\r?\n/)
@@ -328,6 +449,14 @@ export function lineDiff(a: string, b: string): DiffLine[] {
   const ym = y.slice(s, ey)
   const n = xm.length
   const m = ym.length
+  if (n * m > 65_536) {
+    return [
+      ...x.slice(0, s).map((text): DiffLine => ({ kind: 'same', text })),
+      ...xm.map((text): DiffLine => ({ kind: 'del', text })),
+      ...ym.map((text): DiffLine => ({ kind: 'add', text })),
+      ...x.slice(ex).map((text): DiffLine => ({ kind: 'same', text }))
+    ]
+  }
   const dp: Uint32Array[] = []
   for (let i = 0; i <= n; i++) dp.push(new Uint32Array(m + 1))
   for (let i = n - 1; i >= 0; i--)

@@ -28,6 +28,7 @@ interface ProState extends Persisted {
   proMode: boolean
   /** Проект открытой папки (null — папка без avride.project.json или проект не открыт) */
   project: ProProject | null
+  manifestHash: string | null
   /** Текст ошибки, если avride.project.json есть, но некорректен */
   projectError: string | null
   providers: ProviderStatus | null
@@ -46,6 +47,7 @@ export const useProStore = create<ProState>((set) => ({
   ...load(),
   proMode: false,
   project: null,
+  manifestHash: null,
   projectError: null,
   providers: null,
 
@@ -66,7 +68,7 @@ export const useProStore = create<ProState>((set) => ({
     const d = r.data
     if (!d.found) set({ project: null, projectError: 'В папке нет файла avride.project.json.' })
     else if (!d.ok) set({ project: null, projectError: d.error })
-    else set((state) => ({ project: d.project, projectError: null, config: d.project.configurations[state.config] ? state.config : 'Debug' }))
+    else set((state) => ({ project: d.project, manifestHash: d.manifestHash, projectError: null, config: d.project.configurations[state.config] ? state.config : 'Debug' }))
   }
 }))
 
@@ -78,10 +80,10 @@ useProStore.subscribe((s, previous) => {
 })
 
 useProject.subscribe((s, previous) => {
-  if (s.root === previous.root && s.kind === previous.kind) return
+  if (s.projectRevision === previous.projectRevision) return
   ++requestId
   const proMode = s.kind === 'stm32'
-  useProStore.setState({ proMode, project: null, projectError: null })
+  useProStore.setState({ proMode, project: null, manifestHash: null, projectError: null })
   if (!s.root) return
   fixSideView(proMode)
   if (proMode) void useProStore.getState().reloadProject()

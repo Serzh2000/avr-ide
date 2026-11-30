@@ -1,8 +1,8 @@
 // Общий поток данных порта для «Монитора» и «Плоттера»: порт открывается один раз (канал monitor:data).
 import { create } from 'zustand'
 import { lsGet, lsSet, useUi } from '../shell/ui'
-import { useBuild } from './useBuild'
 import { LineSplitter, PlotBuffer } from './plotter'
+import type { PlotSnapshot } from './plotter'
 
 const MAX_TEXT = 200_000
 const KEY = 'avride.plot.v1'
@@ -24,14 +24,14 @@ function loadPrefs(): Prefs {
 interface MonitorStore {
   text: string
   running: boolean
+  sessionPort: string | null
   /** За текущее подключение получены данные платы, помимо служебных сообщений IDE. */
   received: boolean
   /** Порт открывается (запрос ушёл, ответа ещё нет) */
   starting: boolean
   baud: number
   plotVersion: number
-  /** Пауза графика: абсолютный номер точки, на которой график остановлен (null — идёт) */
-  pausedAt: number | null
+  paused: PlotSnapshot | null
   windowN: number
   auto: boolean
 
@@ -50,31 +50,34 @@ interface MonitorStore {
 export const useMonitor = create<MonitorStore>((set, get) => ({
   text: '',
   running: false,
+  sessionPort: null,
   received: false,
   starting: false,
   baud: 115200,
   plotVersion: 0,
-  pausedAt: null,
+  paused: null,
   ...loadPrefs(),
 
   start: async () => {
     const port = useUi.getState().port
     if (!port) { get().note('Выберите порт (кнопка с портом вверху окна).'); return }
-    if (get().running) return
+    if (get().running || get().starting) return
     splitter.reset()
     const baud = get().baud
-    set({ starting: true, received: false })
-    const r = await window.api.monitor.start(port, baud).finally(() => set({ starting: false }))
-    if (r.ok) { set({ running: true }); get().note(`--- ${port} @ ${baud} ---`) }
-    else get().note('Ошибка: ' + r.error)
+    set({ starting: true, sessionPort: port, received: false })
+    const r = await window.api.monitor.start(port, baud)
+    if (!r.ok) { set({ starting: false, sessionPort: null }); get().note('Ошибка: ' + r.error); return }
+    const opened = get().sessionPort === port
+    set({ starting: false, running: opened })
+    if (opened) get().note(`--- ${port} @ ${baud} ---`)
   },
   stop: async () => { await window.api.monitor.stop() },
   send: async (t) => (get().running ? window.api.monitor.send(t) : false),
   setBaud: (baud) => set({ baud }),
   note: (t) => set((s) => ({ text: s.text + t + '\n' })),
   clearText: () => set({ text: '' }),
-  clearPlot: () => { plot.clear(); splitter.reset(); set({ plotVersion: plot.version, pausedAt: null }) },
-  togglePause: () => set((s) => ({ pausedAt: s.pausedAt === null ? plot.total : null })),
+  clearPlot: () => { plot.clear(); splitter.reset(); set({ plotVersion: plot.version, paused: null }) },
+  togglePause: () => set((s) => ({ paused: s.paused ? null : plot.snapshot(s.windowN) })),
   setWindowN: (windowN) => set({ windowN }),
   setAuto: (auto) => set({ auto })
 }))
@@ -92,8 +95,6 @@ export function initMonitor(): void {
     if (e.stream === 'stdout' && plot.feed(splitter.push(e.text)) > 0) useMonitor.setState({ text, received, plotVersion: plot.version })
     else useMonitor.setState({ text, received })
   })
-  window.api.monitor.onClosed(() => useMonitor.setState({ running: false }))
-  // Прошивка занимает порт — на время операции порт закрываем
-  useBuild.subscribe((b, prev) => { if (b.busy && !prev.busy && useMonitor.getState().running) void window.api.monitor.stop() })
+  window.api.monitor.onClosed(() => useMonitor.setState({ running: false, sessionPort: null }))
   useMonitor.subscribe((s) => lsSet(KEY, JSON.stringify({ windowN: s.windowN, auto: s.auto })))
 }

@@ -74,9 +74,8 @@ export default function ManagerPanel({ view }: { view: Mode }): ReactNode {
   useEffect(() => { if (status?.found && mode === 'core') void refreshSources() }, [status?.found, mode, refreshSources])
 
   const instCores = useMemo(() => new Map((cores ?? []).map((c) => [c.id, c])), [cores])
-  const instLibs = useMemo(() => new Map((libs ?? []).map((l) => [l.name, l])), [libs])
 
-  const doOp = async (id: string, p: ReturnType<typeof window.api.cli.installCore>, k: 'core-install' | 'lib-install', label: string): Promise<void> => {
+  const doOp = async (id: string, p: () => ReturnType<typeof window.api.cli.installCore>, k: 'core-install' | 'lib-install', label: string): Promise<void> => {
     setTarget(id)
     showBottom('output')
     const done = await run(p, k, label)
@@ -102,13 +101,16 @@ export default function ManagerPanel({ view }: { view: Mode }): ReactNode {
     })
     if (a !== 'ok') return
     showBottom('output')
-    await run(window.api.cli.addEspUrls(), 'index-update', 'Добавление адресов и обновление индекса')
+    await run(() => window.api.cli.addEspUrls(), 'index-update', 'Добавление адресов и обновление индекса')
   }
 
   if (!status) return <Skeleton rows={5} label="Проверяем arduino-cli…" />
   if (!status.found) return <div className="side-pad"><SetupCard /></div>
 
-  const libRows: LibInfo[] = results ? results.libs : [...(libs ?? [])].sort((a, b) => a.name.localeCompare(b.name))
+  const libRows: LibInfo[] = results ? results.libs.flatMap((row) => {
+    const copies = (libs ?? []).filter((lib) => lib.name === row.name)
+    return copies.length > 1 ? copies : [row]
+  }) : [...(libs ?? [])].sort((a, b) => a.name.localeCompare(b.name))
   const showingInstalled = !results && !coreRes && !q.trim()
   const espMissing = espUrls && (!espUrls.esp8266 || !espUrls.esp32)
   const opLabel = busy && kind !== 'compile' && kind !== 'upload'
@@ -131,11 +133,11 @@ export default function ManagerPanel({ view }: { view: Mode }): ReactNode {
         </div>
         <div className="mgr-btns">
           {mine ? <Spinner /> : !inst?.installed ? (
-            <Button size="sm" loading={busy && target === c.id} disabled={busy} onClick={() => void doOp(c.id, window.api.cli.installCore(c.id), 'core-install', `Установка ${c.id}`)}>Установить</Button>
+            <Button size="sm" loading={busy && target === c.id} disabled={busy} onClick={() => void doOp(c.id, () => window.api.cli.installCore(c.id), 'core-install', `Установка ${c.id}`)}>Установить</Button>
           ) : (
             <>
-              {upd && <Button size="sm" loading={busy && target === c.id} disabled={busy} onClick={() => void doOp(c.id, window.api.cli.upgradeCore(c.id), 'core-install', `Обновление ${c.id}`)}>Обновить</Button>}
-              <button className="icon-btn" title="Удалить поддержку плат (ядро)" disabled={busy} onClick={async () => { if (await askRemove(c.name)) await doOp(c.id, window.api.cli.uninstallCore(c.id), 'core-install', `Удаление ${c.id}`) }}><Icon name="trash" size={14} /></button>
+              {upd && <Button size="sm" loading={busy && target === c.id} disabled={busy} onClick={() => void doOp(c.id, () => window.api.cli.upgradeCore(c.id), 'core-install', `Обновление ${c.id}`)}>Обновить</Button>}
+              <button className="icon-btn" title="Удалить поддержку плат (ядро)" disabled={busy} onClick={async () => { if (await askRemove(c.name)) await doOp(c.id, () => window.api.cli.uninstallCore(c.id), 'core-install', `Удаление ${c.id}`) }}><Icon name="trash" size={14} /></button>
             </>
           )}
         </div>
@@ -213,23 +215,28 @@ export default function ManagerPanel({ view }: { view: Mode }): ReactNode {
         {mode === 'lib' && results && <div className="mgr-sub">Результаты поиска</div>}
         {mode === 'lib' && !results && !q.trim() && <div className="mgr-sub">Установлено</div>}
         {mode === 'lib' && !searching && libRows.map((l) => {
-          const inst = instLibs.get(l.name)
+          const copies = (libs ?? []).filter((lib) => lib.name === l.name)
+          const inst = results ? copies.length === 1 ? copies[0] : l.installDir ? copies.find((copy) => copy.installDir === l.installDir) : undefined : l
+          const duplicate = copies.length > 1
+          const key = inst?.installDir ?? l.name
+          const removalLabel = duplicate && inst?.installDir ? `${l.name} (${inst.installDir})` : l.name
           const upd = !!inst?.latest && !!inst.version && inst.latest !== inst.version
           const mine = target === l.name && busy
           return (
-            <div className="mgr-item" key={l.name}>
+            <div className="mgr-item" key={key}>
               <div className="mgr-main">
                 <div className="mgr-name">{l.name}</div>
                 <div className="mgr-meta">{inst ? `установлена ${inst.version ?? ''}` : l.latest ? `версия ${l.latest}` : ''}{upd ? ` → доступна ${inst.latest}` : ''}</div>
+                {duplicate && inst?.installDir && <div className="mgr-meta">{inst.installDir}</div>}
                 {l.sentence && <div className="mgr-desc">{l.sentence}</div>}
               </div>
               <div className="mgr-btns">
                 {mine ? <Spinner /> : !inst ? (
-                  <Button size="sm" loading={busy && target === l.name} disabled={busy} onClick={() => void doOp(l.name, window.api.cli.installLib(l.name), 'lib-install', `Установка ${l.name}`)}>Установить</Button>
+                  <Button size="sm" loading={busy && target === l.name} disabled={busy} onClick={() => void doOp(l.name, () => window.api.cli.installLib(l.name), 'lib-install', `Установка ${l.name}`)}>Установить</Button>
                 ) : (
                   <>
-                    {upd && <Button size="sm" loading={busy && target === l.name} disabled={busy} onClick={() => void doOp(l.name, window.api.cli.upgradeLib(l.name), 'lib-install', `Обновление ${l.name}`)}>Обновить</Button>}
-                    <button className="icon-btn" title="Удалить библиотеку" disabled={busy} onClick={async () => { if (await askRemove(l.name)) await doOp(l.name, window.api.cli.uninstallLib(l.name), 'lib-install', `Удаление ${l.name}`) }}><Icon name="trash" size={14} /></button>
+                    {upd && <Button size="sm" loading={busy && target === l.name} disabled={busy} onClick={() => void doOp(l.name, () => window.api.cli.upgradeLib(l.name, inst.installDir), 'lib-install', `Обновление ${l.name}`)}>Обновить</Button>}
+                    <button className="icon-btn" title="Удалить библиотеку" disabled={busy} onClick={async () => { if (await askRemove(removalLabel)) await doOp(l.name, () => window.api.cli.uninstallLib(l.name, inst.installDir), 'lib-install', `Удаление ${l.name}`) }}><Icon name="trash" size={14} /></button>
                   </>
                 )}
               </div>

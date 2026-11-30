@@ -92,6 +92,7 @@ function CoreStrip({ sel }: { sel: BoardRow | null }): ReactNode {
   }
 
   const pack = packFor(packs, core)
+  const external = (packs ?? []).filter((p) => p.origin === 'external' && p.coreId === core && (p.status === 'ready' || p.status === 'upgrade'))
   const failed = !running && !!error
   const tail = failed ? log.trim().split(/\r?\n/).slice(-5).join('\n') : ''
   return (
@@ -100,7 +101,7 @@ function CoreStrip({ sel }: { sel: BoardRow | null }): ReactNode {
         <div className="wz-core-row" data-testid="wz-kit">
           <div className="wz-core-text">
             Для платы «{sel.name}» нужно ядро <b>{coreLabel(core)}</b>. Его можно установить <b>из комплекта, без интернета</b>: версия {pack.version}, {packTime(pack)}, понадобится около {fmtBytes(pack.diskNeed)} свободного места.
-            {isEsp && !urlsKnown && <span className="dim"> В настройки arduino-cli будет добавлен официальный адрес пакетов ({core === 'esp32:esp32' ? 'ESP32' : 'ESP8266'}), чтобы ядро потом обновлялось из менеджера.</span>}
+            {isEsp && !urlsKnown && pack.indexUrl && <span className="dim"> Адрес для обновлений: {pack.indexUrl}.</span>}
           </div>
           <div className="wz-core-btns">
             <Button variant="primary" data-testid="wz-install-pack" disabled={busy} onClick={() => void installFromKit(pack)}>
@@ -110,6 +111,14 @@ function CoreStrip({ sel }: { sel: BoardRow | null }): ReactNode {
           </div>
         </div>
       )}
+      {!running && external.map((p) => (
+        <div className="wz-core-row" key={p.key} data-testid="wz-external-pack" data-version={p.version}>
+          <div className="wz-core-text">
+            Внешний комплект {p.title}, версия {p.version}. Папка: {p.where}. Адрес из комплекта: {p.indexUrl}. Издатель не подтверждён.
+          </div>
+          <Button disabled={busy} onClick={() => void installFromKit(p)}>Установить внешний комплект…</Button>
+        </div>
+      ))}
       {!running && !pack && srcCore && (
         <div className="wz-core-row" data-testid="wz-src-core">
           <div className="wz-core-text">
@@ -375,11 +384,11 @@ function Wizard(): ReactNode {
   // Пока пользователь не выбирал сам: если прошлая плата без ядра — предлагаем первую из установленных
   useEffect(() => {
     if (chosen) return
-    const cur = rows.find((r) => r.fqbn === fqbn)
-    if (cur?.installed) return
+    const preferred = curFqbn || 'arduino:avr:uno'
+    if (matchRow(rows, preferred)?.installed) { setFqbnState(preferred); return }
     const best = bestRow(rows)
     if (best) setFqbnState(best.fqbn)
-  }, [rows, chosen, fqbn])
+  }, [rows, chosen, curFqbn])
   const [name, setName] = useState('')
   const [mode, setMode] = useState<'code' | 'blocks'>(() => { try { return localStorage.getItem('avride.newProjectMode') === 'blocks' ? 'blocks' : 'code' } catch { return 'code' } })
   const [touched, setTouched] = useState(false)
@@ -459,16 +468,17 @@ function Wizard(): ReactNode {
     if (!canCreate) return
     setBusy(true); setErr(null)
     try { localStorage.setItem('avride.newProjectMode', mode) } catch { /* без localStorage */ }
-    const e = await useProject.getState().createProject(name, parent || undefined, fqbn)
+    const result = await useProject.getState().createProject(name, parent || undefined, fqbn)
     // Оболочка при открытии проекта перерисовывается (мастер размонтируется) — закрываем независимо от этого
-    if (!e) {
+    if (result.kind === 'created') {
       close()
-      if (mode === 'blocks') useProject.getState().openPanel('blocks')
+      const project = useProject.getState()
+      if (mode === 'blocks' && project.projectRevision === result.revision) project.openPanel('blocks')
       return
     }
     if (!alive.current) return
     setBusy(false)
-    setErr(e)
+    if (result.kind === 'error') setErr(result.error)
   }
 
   const stopInstallation = async (): Promise<void> => {

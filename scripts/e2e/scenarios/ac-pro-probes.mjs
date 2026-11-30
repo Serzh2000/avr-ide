@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, assertEq, assertIncludes, openWorkspaceTool, advanceFlashWizard } from '../lib/kit.mjs'
 import { sleep } from '../lib/cdp.mjs'
-import { buildFakeProgram, fakeArmTools } from '../fakes/arm-tools.mjs'
+import { buildFakeProgram, fakeArmTools, fakeOpenOcd } from '../fakes/arm-tools.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FAKES = resolve(HERE, '..', 'fakes')
@@ -52,7 +52,7 @@ export default {
   projects: ['ProbeTest'],
   get env() { return {
     AVRIDE_PRO_GCC: fakeArmTools(WORK),
-    AVRIDE_PRO_OPENOCD: join(FAKES, 'fake-openocd.mjs'),
+    AVRIDE_PRO_OPENOCD: fakeOpenOcd(WORK),
     AVRIDE_PRO_GDB: join(FAKES, 'fake-gdb.mjs'),
     AVRIDE_PRO_PROBES: JSON.stringify(PROBES),
     AVRIDE_PRO_SWO_SAVE_PATH: SAVED,
@@ -103,7 +103,7 @@ export default {
     assertIncludes(cmd, 'transport select swd', 'SWD (не hla_swd)')
     assertIncludes(cmd, 'adapter serial 000601003266', 'серийный номер J-Link')
     assert(!/hla_swd|stlink\.cfg/.test(cmd), 'нет настроек ST-Link: ' + cmd)
-    assert(/program \{[^}]*ProbeTest\.elf\} verify reset exit/.test(cmd), 'команда program: ' + cmd)
+    assert(/program \{[^}]*avride-flash-[^}]*ProbeTest\.elf\} verify reset exit/.test(cmd), 'команда program: ' + cmd)
 
     // 4. Ошибки J-Link: нет устройства, не тот драйвер (по ответу OpenOCD)
     setMode('noprobe')

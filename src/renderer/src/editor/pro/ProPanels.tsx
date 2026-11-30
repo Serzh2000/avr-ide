@@ -19,7 +19,7 @@ export interface PanelHooks {
   /** Папка проекта (для коротких путей) */
   root: string | null
   onOpen: (path: string, line: number, col: number) => void
-  onApply: (files: { path: string; text: string }[]) => Promise<void>
+  onApply: (files: { path: string; text: string; previous: string; previousDisk: string }[]) => Promise<void>
   /** Вернуть фокус в редактор после закрытия */
   focusEditor: () => void
 }
@@ -162,7 +162,7 @@ function Rename({ p, hooks }: { p: Extract<PanelState, { kind: 'rename' }>; hook
   const apply = async (): Promise<void> => {
     if (!plan || !plan.ok) return
     setBusy(true)
-    await hooks.onApply(plan.files.map((f) => ({ path: f.path, text: f.newText })))
+    await hooks.onApply(plan.files.map((f) => ({ path: f.path, text: f.newText, previous: f.previous, previousDisk: f.previousDisk })))
     setBusy(false)
     close()
     hooks.focusEditor()

@@ -3,6 +3,8 @@
 // Ответы хранятся в web_design.json (поле wizard), чтобы мастер можно было открыть снова и поменять любой шаг.
 import { createBlock, createProject } from './factory'
 import { checkPin, pinChoices } from './pins'
+import type { SketchInfo } from '../../uibuilder/sketch/parse'
+import { pageVariableLimit } from '../../uibuilder/sketch/resolve'
 import type { PinRole } from './pins'
 import type { Binding, Block, Platform, VarType, WdProject, WdVariable } from './types'
 
@@ -108,10 +110,10 @@ export function suggestVarName(label: string, taken: Set<string>): string {
 }
 
 /** Первый подходящий свободный пин для роли. */
-export function suggestPin(platform: Platform, role: PinRole, used: Set<number>): number {
-  const all = pinChoices(platform, role)
+export function suggestPin(platform: Platform, role: PinRole, used: Set<number>, fqbn?: string): number {
+  const all = pinChoices(platform, role, fqbn)
   // сначала пины без замечаний (не загрузочные, не TX/RX, не flash)
-  const safe = all.filter((c) => pinIsSafe(platform, c.pin, role))
+  const safe = all.filter((c) => pinIsSafe(platform, c.pin, role, fqbn))
   return (safe.find((c) => !used.has(c.pin)) ?? all.find((c) => !used.has(c.pin)) ?? all[0])?.pin ?? 0
 }
 
@@ -123,10 +125,10 @@ const AVOID: Record<Platform, number[]> = {
 }
 
 /** Пин без замечаний для роли и не из «неудобных» (для подсказки в списке). */
-export const pinIsSafe = (platform: Platform, pin: number, role: PinRole): boolean =>
-  checkPin(platform, pin, role).length === 0 && !AVOID[platform].includes(pin)
+export const pinIsSafe = (platform: Platform, pin: number, role: PinRole, fqbn?: string): boolean =>
+  checkPin(platform, pin, role, fqbn).length === 0 && !AVOID[platform].includes(pin)
 
-export function newWizItem(platform: Platform, kind: WizKind, items: WizItem[], label?: string): WizItem {
+export function newWizItem(platform: Platform, kind: WizKind, items: WizItem[], label?: string, fqbn?: string): WizItem {
   const k = WIZ_KINDS[kind]
   const used = new Set(items.flatMap((i) => (i.link.kind === 'pin' ? [i.link.pin] : [])))
   const ids = new Set(items.map((i) => i.id))
@@ -135,21 +137,21 @@ export function newWizItem(platform: Platform, kind: WizKind, items: WizItem[], 
   const name = label ?? k.defaultLabel
   // Показания (температура, влажность) обычно читает скетч из датчика — по умолчанию новая переменная.
   // Управление (свет, реле, мотор) — сразу пин. Свободного пина нет (на ESP8266 один аналоговый) — тоже переменная.
-  const free = pinChoices(platform, k.pinRole).some((c) => !used.has(c.pin) && pinIsSafe(platform, c.pin, k.pinRole))
+  const free = pinChoices(platform, k.pinRole, fqbn).some((c) => !used.has(c.pin) && pinIsSafe(platform, c.pin, k.pinRole, fqbn))
   const varsTaken = new Set(items.flatMap((i) => (i.link.kind === 'var' ? [i.link.name] : [])))
   const link: WizLink = k.pinRole === 'in-analog' || !free
     ? { kind: 'var', name: suggestVarName(name, varsTaken), existing: false }
-    : { kind: 'pin', pin: suggestPin(platform, k.pinRole, used) }
+    : { kind: 'pin', pin: suggestPin(platform, k.pinRole, used, fqbn) }
   const it: WizItem = { id, kind, label: name, link }
   if (k.range) Object.assign(it, k.range)
   return it
 }
 
 /** Элементы готового набора: свободные пины и переменные, свои диапазоны. */
-export function starterItems(platform: Platform, st: WizStarter): WizItem[] {
+export function starterItems(platform: Platform, st: WizStarter, fqbn?: string): WizItem[] {
   const items: WizItem[] = []
   st.kinds.forEach((k, i) => {
-    const it = newWizItem(platform, k, items, st.labels?.[i])
+    const it = newWizItem(platform, k, items, st.labels?.[i], fqbn)
     const r = st.ranges?.[i]
     if (r) Object.assign(it, r)
     items.push(it)
@@ -267,7 +269,7 @@ export function parseWizardSpec(raw: unknown, platform: Platform): WizardSpec | 
     const l = (it.link && typeof it.link === 'object' ? it.link : {}) as Record<string, unknown>
     if (!kind) continue
     const link: WizLink | null = l.kind === 'pin' && n(l.pin) !== undefined ? { kind: 'pin', pin: n(l.pin)! }
-      : l.kind === 'var' && typeof l.name === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,40}$/.test(l.name) ? { kind: 'var', name: l.name, existing: l.existing === true }
+      : l.kind === 'var' && typeof l.name === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(l.name) ? { kind: 'var', name: l.name, existing: l.existing === true }
       : null
     if (!link) continue
     items.push({ id: s(it.id, kind, 40) || kind, kind, label: s(it.label, WIZ_KINDS[kind].defaultLabel, 60), link, min: n(it.min), max: n(it.max), unit: typeof it.unit === 'string' ? it.unit.slice(0, 12) : undefined })
@@ -290,18 +292,33 @@ export function parseWizardSpec(raw: unknown, platform: Platform): WizardSpec | 
 }
 
 /** Что не так с ответами (показывается на шаге и блокирует «Готово»). */
-export function wizardProblems(spec: WizardSpec): Array<{ step: 'items' | 'links' | 'wifi'; text: string }> {
+export function wizardProblems(spec: WizardSpec, platform?: Platform, sketch?: SketchInfo | null, fqbn?: string): Array<{ step: 'items' | 'links' | 'wifi'; text: string }> {
   const out: Array<{ step: 'items' | 'links' | 'wifi'; text: string }> = []
   if (!spec.items.length) out.push({ step: 'items', text: 'Добавьте хотя бы один элемент.' })
   const pins = new Map<number, string>()
+  const header = spec.target === 'espui' ? 'ui_generated.h' : 'web_generated.h'
+  const limit = sketch ? pageVariableLimit(sketch, header) : undefined
   for (const it of spec.items) {
     if (!it.label.trim()) out.push({ step: 'items', text: 'У каждого элемента должно быть название.' })
     if (it.link.kind === 'pin') {
+      const role = WIZ_KINDS[it.kind].pinRole
+      const pin = it.link.pin
+      if (platform && !pinChoices(platform, role, fqbn).some((p) => p.pin === pin)) {
+        out.push({ step: 'links', text: `«${it.label}»: пин ${it.link.pin} не подходит для этого элемента. Выберите другой пин.` })
+      }
       const prev = pins.get(it.link.pin)
       if (prev) out.push({ step: 'links', text: `«${prev}» и «${it.label}» подключены к одному пину ${it.link.pin}.` })
       pins.set(it.link.pin, it.label)
     } else if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(it.link.name)) {
       out.push({ step: 'links', text: `Имя переменной для «${it.label}»: только латинские буквы, цифры и _, не с цифры.` })
+    } else if (it.link.existing && sketch) {
+      const name = it.link.name
+      const variable = sketch.vars.find((v) => v.name === name)
+      if (!variable) out.push({ step: 'links', text: `Переменная «${name}» исчезла из скетча. Выберите другую.` })
+      else if (variable.conditional) out.push({ step: 'links', text: `Переменная «${name}» объявлена внутри #if. Объявите её там, где она видна странице для выбранной платы.` })
+      else if (limit && variable.endOffset > limit.offset) {
+        out.push({ step: 'links', text: `Переменная «${name}» находится в строке ${variable.line}. Перенесите её выше строки ${limit.line} или опустите подключение страницы.` })
+      }
     }
     if (it.min !== undefined && it.max !== undefined && it.min >= it.max) out.push({ step: 'items', text: `«${it.label}»: минимум должен быть меньше максимума.` })
   }
@@ -309,5 +326,9 @@ export function wizardProblems(spec: WizardSpec): Array<{ step: 'items' | 'links
     if (!spec.wifi.apSsid.trim()) out.push({ step: 'wifi', text: 'Придумайте имя сети.' })
     if (spec.wifi.apPassword && spec.wifi.apPassword.length < 8) out.push({ step: 'wifi', text: 'Пароль сети — минимум 8 символов (или оставьте пустым).' })
   } else if (!spec.wifi.ssid.trim()) out.push({ step: 'wifi', text: 'Введите имя домашней сети Wi‑Fi.' })
+  if (spec.target === 'web' && spec.items.some((item) => WIZ_KINDS[item.kind].pinRole.startsWith('out')) &&
+      (!/^[\x21-\x7e]{8,63}$/.test(spec.wifi.apPassword) || spec.wifi.apPassword === '12345678' || spec.wifi.apPassword === spec.wifi.password)) {
+    out.push({ step: 'wifi', text: 'Придумайте отдельный пароль панели для этого устройства (8–63 латинских букв, цифр или знаков).' })
+  }
   return out
 }

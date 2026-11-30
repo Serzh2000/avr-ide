@@ -293,6 +293,7 @@ function rgbStrip(platform: Platform): WdProject {
 
 function siteTemplate(platform: Platform): WdProject {
   const p = createProject(platform)
+  p.wifi.mode = 'ap'
   p.page.title = 'Сайт устройства'
   p.pages = [{ id: 'home', title: 'Главная' }, { id: 'settings', title: 'Настройки' }]
   p.variables = [

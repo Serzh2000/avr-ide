@@ -30,7 +30,7 @@ export async function bundledLibraries(): Promise<{ dir: string; libraries: Bund
           !/^[0-9a-f]{64}$/.test(lib.sha256 ?? '') || !Array.isArray(lib.architectures)) return []
       return [{
         name: lib.name, version: lib.version, file: lib.file, sha256: lib.sha256,
-        depends: Array.isArray(lib.depends) ? lib.depends.filter((d: unknown): d is string => typeof d === 'string' && isLibName(d)) : [],
+        depends: Array.isArray(lib.depends) ? lib.depends.filter((d: unknown): d is string => typeof d === 'string' && d.length <= 240 && isLibName(d.split(' (')[0])) : [],
         architectures: lib.architectures.filter((a: unknown): a is string => typeof a === 'string'),
         providesIncludes: Array.isArray(lib.providesIncludes) ? lib.providesIncludes.filter((h: unknown): h is string => typeof h === 'string') : undefined
       }]

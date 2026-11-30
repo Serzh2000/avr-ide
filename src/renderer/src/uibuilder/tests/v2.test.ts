@@ -1,3 +1,4 @@
+import { staticInitialValue } from '../core/espuijson'
 // Тесты генератора v2: новые виджеты, стили, темы, шаблоны, миграция, экранирование, JSON страницы ESPUI.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -19,6 +20,7 @@ import {
   classProblem,
   compileStyle,
   createDefaultProject,
+  createElement,
   createProjectFromTemplate,
   duplicateTab,
   generate,
@@ -87,14 +89,14 @@ test('callback-привязка: прототип функции пользов�
 
 test('pad с var: callback пишет код события в int', () => {
   const g = generate(richProject('esp32'), 'esp32')
-  assert.match(g, /void cb_padMove\(Control\* sender, int type\) \{\n {2}\(void\)sender;\n {2}padEvent = type;\n\}/)
+  assert.match(g, /void cb_padMove\(Control\* sender, int type\) \{\n {2}\(void\)sender;\n {2}::padEvent = type;\n\}/)
   assert.match(g, /ControlType::PadWithCenter, "Движение", "", ControlColor::Carrot, tabCtl, &cb_padMove\)/)
 })
 
 test('password/time/fileDisplay/accel: ControlType и значения', () => {
   const g = generate(richProject('esp32'), 'esp32')
   assert.match(g, /ControlType::Password, "Ключ", "", /)
-  assert.match(g, /secret = sender->value;/)
+  assert.match(g, /secret = value;/)
   assert.match(g, /ControlType::Time, "Время", "", /)
   assert.match(g, /ControlType::FileDisplay, "Лог", "\/log\.txt", /)
   assert.match(g, /ControlType::Accel, "Наклон", "", ControlColor::Turquoise, tabCtl, &onTilt\)/)
@@ -104,7 +106,7 @@ test('password/time/fileDisplay/accel: ControlType и значения', () => {
 
 test('button toggle: переменная и пин', () => {
   const g = generate(richProject('esp32'), 'esp32')
-  assert.match(g, /if \(type == B_DOWN\) flag = !flag;/)
+  assert.match(g, /if \(type == B_DOWN\) ::flag = !::flag;/)
   assert.match(g, /static bool st = false;\n {2}if \(type != B_DOWN\) return;\n {2}st = !st;\n {2}digitalWrite\(4, st \? HIGH : LOW\);/)
 })
 
@@ -402,4 +404,74 @@ test('buildEspuiPage: структура сообщения InitialGui', () => {
   // уникальные возрастающие id
   const ids = c.slice(1).map((x) => x.id as number)
   assert.deepEqual(ids, ids.map((_, i) => i + 1))
+})
+
+test('именованный пин переключателя разрешается вне callback', () => {
+  const p = mini()
+  const relay = createElement('switcher', p)
+  relay.id = 'relay'
+  relay.binding = { kind: 'pin', pin: 25, pinName: 'on', direction: 'toPin', mode: 'digital' }
+  p.tabs[0].elements.push(relay)
+  const header = generate(p, 'esp32')
+  assert.match(header, /static int ui_pin_relay\(\) \{ return on; \}/)
+  assert.match(header, /digitalWrite\(ui_pin_relay\(\), ui_switchActive \?/)
+  assert.doesNotMatch(header, /bool on = /)
+})
+
+test('двусторонняя String на ESP32 применяет последнее значение в ui_loop', () => {
+  const p = mini()
+  p.variables.push({ name: 'sensorText', type: 'String', init: '' })
+  const item = createElement('text', p)
+  item.id = 'update'
+  item.binding = { kind: 'var', variable: 'sensorText', direction: 'both' }
+  p.tabs[0].elements.push(item)
+  const header = generate(p, 'esp32')
+  assert.match(header, /ui_queueString\(ui_pending_sensorText, sender->value, \[\]\(const String& value\)/)
+  assert.doesNotMatch(header, /::sensorText = sender->value/)
+  assert.match(header, /slot = \{copy, apply\};[\s\S]*?delete previous;/)
+  assert.match(header, /ESPUI.updateText\(update,/)
+  assert.match(header, /inline void ui_loop\(\) \{\s+ui_applyPending\(ui_pending_sensorText\);/)
+})
+
+test('Number даёт десятичную строку для внешнего uint32_t вне диапазона int', () => {
+  const p = mini()
+  p.variables.push({ name: 'counter', type: 'int', init: '3000000000', external: true })
+  const item = createElement('number', p)
+  item.id = 'countIn'
+  item.props.max = 4000000000
+  item.binding = { kind: 'var', variable: 'counter', direction: 'toUi' }
+  p.tabs[0].elements.push(item)
+  const header = generate(p, 'esp32')
+  assert.match(header, /decltype\(\+::counter\) cur = ::counter;/)
+  assert.match(header, /ESPUI.updateControlValue\(countIn, String\(cur\)\)/)
+})
+
+test('начальный динамический Label в ESPUI превью показывает разметку буквально', () => {
+  const p = mini()
+  p.variables.push({ name: 'sensorText', type: 'String', init: "<b>датчик</b> & 'цитата'" })
+  const label = createElement('label', p)
+  label.binding = { kind: 'var', variable: 'sensorText', direction: 'toUi' }
+  assert.equal(staticInitialValue(p, label), '&lt;b&gt;датчик&lt;/b&gt; &amp; &#39;цитата&#39;')
+})
+
+test('Number с float применяет вход и кэш в основном цикле, с широким int проверяет диапазон', () => {
+  const p = mini()
+  p.variables.push({ name: 'temperature', type: 'float', init: '0' }, { name: 'counter', type: 'int', init: '0', external: true })
+  for (const variable of ['temperature', 'counter']) {
+    const item = createElement('number', p)
+    item.id = variable === 'temperature' ? 'degrees' : 'countIn'
+    item.props.max = 6000000000
+    item.binding = { kind: 'var', variable, direction: 'both' }
+    p.tabs[0].elements.push(item)
+  }
+  const slider = createElement('slider', p)
+  slider.id = 'dimmer'
+  slider.binding = { kind: 'pin', pin: 25, pinName: 'val', direction: 'toPin', mode: 'analog' }
+  p.tabs[0].elements.push(slider)
+  const header = generate(p, 'esp32')
+  assert.match(header, /ui_queueString\(ui_pending_temperature, sender->value, [\s\S]*?::temperature = value\.toFloat\(\);[\s\S]*?ui_prev_degrees =/)
+  assert.match(header, /ui_applyPending\(ui_pending_temperature\)/)
+  assert.match(header, /strtoull\(text, &end, 10\)/)
+  assert.match(header, /ui_readInteger\(sender->value, ::counter\)/)
+  assert.match(header, /ledcWrite\(ui_pin_dimmer\(\), constrain\(val/)
 })

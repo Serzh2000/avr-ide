@@ -17,8 +17,8 @@ import { Icon } from './ui/icons'
 import { bindInfo, canBind } from './ui/bindinfo'
 import { Splitter, usePersistedSize, usePopoverClose, Select } from '../shell/kit'
 import { PageLinkChip } from '../shell/PageLinkChip'
-import { savePageJson, usePageLink } from '../shell/pageLink'
-import { PAGE_SPECS } from './sketch/integrate'
+import { savePageJson, syncPagePlatform, usePageLink, writePageHeader } from '../shell/pageLink'
+import { isPageInclude, PAGE_SPECS } from './sketch/integrate'
 import { serializeUiPage } from '../shell/pageGen'
 import { usePageWizard } from '../shell/pageWizard'
 
@@ -62,11 +62,11 @@ export default function UiBuilder({ host }: { host?: UiBuilderHost } = {}): Reac
 
   // Скетч разбирается на лету; «отложенное» значение не мешает набору текста в редакторе.
   const code = useDeferredValue(host?.sketchCode)
-  const sketch = useMemo(() => (code === undefined ? null : parseSketch(code)), [code])
+  const sketch = useMemo(() => (code === undefined ? null : parseSketch(code, host?.platform)), [code, host?.platform])
 
   // Платформа берётся из выбранной платы IDE
   useEffect(() => {
-    if (!loading && (host?.platform === 'esp32' || host?.platform === 'esp8266') && host.platform !== useUiBuilder.getState().project.platform) useUiBuilder.getState().setPlatform(host.platform)
+    if (!loading && (host?.platform === 'esp32' || host?.platform === 'esp8266') && host.platform !== useUiBuilder.getState().project.platform) syncPagePlatform('ui', () => useUiBuilder.getState().setPlatform(host.platform as 'esp32' | 'esp8266'))
   }, [host?.platform, loading])
 
   const ctx = useMemo<BuilderCtx>(() => {
@@ -81,7 +81,7 @@ export default function UiBuilder({ host }: { host?: UiBuilderHost } = {}): Reac
   const selEl = selected ? ctx.effective.tabs.flatMap((t) => t.elements).find((e) => e.id === selected) : undefined
   const allEls = ctx.effective.tabs.flatMap((t) => t.elements)
   const unboundEls = allEls.filter((e) => canBind(e.type) && bindInfo(e, ctx.effective, ctx.sketch, ctx.issues).state === 'none')
-  const connected = !!sketch && sketch.includes.some((i) => i.header === PAGE_SPECS.ui.header)
+  const connected = usePageLink((s) => s.ui.connected)
   const hint = allEls.length === 0 ? 'Шаг 1 из 3: добавьте элемент — клик в списке слева'
     : unboundEls.length > 0 ? `Шаг 2 из 3: свяжите «${unboundEls[0].label || unboundEls[0].id}» с переменной` + (unboundEls.length > 1 ? ` (и ещё ${unboundEls.length - 1})` : '')
     : host && connected ? ''
@@ -98,9 +98,13 @@ export default function UiBuilder({ host }: { host?: UiBuilderHost } = {}): Reac
   }, [req, loading])
   /** «Обновить» в плашке: переписать ui_generated.h и ui.json, скетч не трогаем. */
   const refreshFiles = async (): Promise<void> => {
+    if (usePageLink.getState().ui.headerOnly) { setInserting(true); return }
+    if (ctx.issues.some((i) => i.code === 'sketch-var-after-include')) {
+      st().setView('issues')
+      return
+    }
     if (!host || !await savePageJson(host.sketchDir, 'ui', serializeUiPage(project, ledcApi))) return
-    const p = await host.writeFile(PAGE_SPECS.ui.header, ctx.code)
-    if (p && usePageLink.getState().root === host.sketchDir) usePageLink.getState().patch('ui', { header: ctx.code })
+    await writePageHeader(host.sketchDir, 'ui', ctx.code)
   }
   const warns = ctx.issues.length - errs
 

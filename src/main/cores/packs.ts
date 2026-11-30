@@ -1,12 +1,16 @@
 // Работа с пакетами ядер на диске (без electron): поиск, проверка файлов, копирование, установка через arduino-cli.
-import { createHash } from 'crypto'
-import { createReadStream, createWriteStream } from 'fs'
+import { createHash, randomUUID } from 'crypto'
+import { constants, createReadStream } from 'fs'
 import { pipeline } from 'stream/promises'
+import { Transform, Writable } from 'node:stream'
 import { createGunzip } from 'zlib'
 import { copyFile, lstat, mkdir, readdir, readFile, rename, rm, statfs } from 'fs/promises'
 import { basename, dirname, join, parse, resolve } from 'path'
-import { indexFileName, parseManifest, planInstall, resolveInside } from './core'
+import { compareVersions } from '../boardsources/core'
+import { checkedPath, missing, moveNoReplace, readPrefix, withFileLock, writeLocked } from '../files/safe-file'
+import { indexFileName, indexSatisfies, MAX_LIBRARY_INDEX_BYTES, OFFICIAL_INDEX_URL, parseManifest, planInstall, resolveInside } from './core'
 import type { InstallPlan, PackManifest } from './core'
+import { verifyIndexSignature } from '../../shared/arduino-index-signature.mjs'
 
 export type Origin = 'bundled' | 'external'
 
@@ -24,6 +28,9 @@ export interface FoundPack {
 export interface Root { dir: string; origin: Origin }
 
 const PACK_DIR_RE = /^AVR-IDE-core-/i
+const MAX_PACKAGE_INDEX_BYTES = 60 * 1024 * 1024
+const MAX_SIGNATURE_BYTES = 64 * 1024
+const digest = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex')
 const isDir = async (p: string): Promise<boolean> => (await lstat(p).catch(() => null))?.isDirectory() ?? false
 
 async function readPack(dir: string, origin: Origin): Promise<FoundPack | null> {
@@ -75,16 +82,12 @@ export async function scanRoots(roots: Root[]): Promise<FoundPack[]> {
       if (r.origin === 'external') for (const sub of (await readdir(p).catch(() => [] as string[])).slice(0, 20)) if (PACK_DIR_RE.test(sub)) add(await readPack(join(p, sub), r.origin))
     }
   }
-  // ключи и устранение дублей: на одно ядро — самая свежая версия, при равенстве встроенный раньше внешнего
+  // Встроенные комплекты идут первыми. Внешние выбираются отдельно.
   const good = out.filter((p) => p.manifest)
-  good.sort((a, b) => cmpVer(b.manifest!.version, a.manifest!.version) || (a.origin === 'bundled' ? -1 : 1) - (b.origin === 'bundled' ? -1 : 1))
-  const byCore = new Set<string>()
+  good.sort((a, b) => Number(a.origin === 'external') - Number(b.origin === 'external') || compareVersions(b.manifest!.version, a.manifest!.version))
   const result: FoundPack[] = []
   for (const p of good) {
-    const id = `${p.manifest!.coreId}`
-    if (byCore.has(id)) continue
-    byCore.add(id)
-    p.key = `${p.origin === 'bundled' ? 'b' : 'e'}:${p.manifest!.id}:${p.manifest!.version}:${createHash('sha1').update(resolve(p.dir).toLowerCase()).digest('hex').slice(0, 10)}`
+    p.key = `${p.origin === 'bundled' ? 'b' : 'e'}:${p.manifest!.id}:${p.manifest!.version}:${createHash('sha1').update(resolve(p.dir).toLowerCase()).update(JSON.stringify(p.manifest)).digest('hex').slice(0, 10)}`
     result.push(p)
   }
   for (const p of out.filter((x) => !x.manifest)) {
@@ -92,13 +95,6 @@ export async function scanRoots(roots: Root[]): Promise<FoundPack[]> {
     result.push(p)
   }
   return result
-}
-
-function cmpVer(a: string, b: string): number {
-  const pa = a.split(/[.\-+]/).map((x) => parseInt(x, 10) || 0)
-  const pb = b.split(/[.\-+]/).map((x) => parseInt(x, 10) || 0)
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0)
-  return 0
 }
 
 // ---------- Проверка файлов ----------
@@ -185,33 +181,104 @@ export interface InstallDeps {
   progress: (p: Progress) => void
   signal: AbortSignal
   runCli: (args: string[]) => Promise<number | null>
+  rollbackUrl: (url: string) => Promise<void>
+}
+
+export async function validLibraryIndex(data: string): Promise<boolean> {
+  try {
+    const path = await dataIndexPath(data, 'library_index.json')
+    const signature = await dataIndexPath(data, 'library_index.json.sig')
+    const [file, sig] = await Promise.all([lstat(path), lstat(signature)])
+    if (!file.isFile() || file.size > MAX_LIBRARY_INDEX_BYTES || !sig.isFile() || sig.size > 64 * 1024) return false
+    const [bytes, signed] = await Promise.all([readFile(path), readFile(signature)])
+    verifyIndexSignature(bytes, signed)
+    return Array.isArray(JSON.parse(bytes.toString('utf8')).libraries)
+  } catch { return false }
 }
 
 /** Читает индексы из каталога данных (нет файла/не JSON → null). */
+async function dataIndexPath(data: string, name: string): Promise<string> {
+  const target = join(data, name)
+  const dir = await checkedPath(data, data)
+  const path = await checkedPath(data, target)
+  if (path !== join(dir, name) || dirname(path) !== dir) throw new Error('Файл индекса перенаправлен ссылкой.')
+  return path
+}
+
 async function readDataIndexes(data: string, m: PackManifest): Promise<Map<string, unknown | null>> {
   const map = new Map<string, unknown | null>()
   for (const ix of m.indexes) {
     const n = indexFileName(ix.url)
-    try { map.set(n, JSON.parse((await readFile(join(data, n), 'utf8')).replace(/^﻿/, ''))) } catch { map.set(n, null) }
+    try {
+      const bytes = await dataBytes(data, n, MAX_PACKAGE_INDEX_BYTES)
+      if (!bytes) { map.set(n, null); continue }
+      if (ix.url === OFFICIAL_INDEX_URL) {
+        const sig = await dataBytes(data, n + '.sig', MAX_SIGNATURE_BYTES)
+        if (!sig) throw new Error('Нет подписи индекса.')
+        verifyIndexSignature(bytes, sig)
+      }
+      map.set(n, JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')))
+    } catch { map.set(n, null) }
   }
   return map
 }
 
-async function stagedFiles(downloads: string, m: PackManifest): Promise<Map<string, number>> {
-  const map = new Map<string, number>()
+async function dataBytes(data: string, name: string, limit: number): Promise<Buffer | null> {
+  if (!await lstat(data).catch((e) => { if (!missing(e)) throw e; return null })) return null
+  const path = await dataIndexPath(data, name)
+  const file = await lstat(path).catch((e) => { if (!missing(e)) throw e; return null })
+  if (!file) return null
+  if (!file.isFile() || file.size > limit) throw new Error(`Не удалось проверить файл ${name} в каталоге Arduino.`)
+  const bytes = await readPrefix(path, file.size + 1)
+  if (!bytes || bytes.length !== file.size) throw new Error(`Файл ${name} изменился.`)
+  return bytes
+}
+
+async function packBytes(dir: string, entry: { file: string; size: number; sha256: string }, limit: number): Promise<Buffer> {
+  if (entry.size > limit) throw new Error(`Файл ${entry.file} слишком большой.`)
+  const path = await checkedPath(dir, resolveInside(dir, entry.file))
+  const bytes = await readPrefix(path, entry.size + 1)
+  if (!bytes || bytes.length !== entry.size || digest(bytes) !== entry.sha256) throw new Error(`Файл ${entry.file} изменился.`)
+  return bytes
+}
+
+export async function unpackLibraryIndex(src: string, sha256: string, signal: AbortSignal, limit = MAX_LIBRARY_INDEX_BYTES): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  let size = 0
+  const hash = createHash('sha256')
+  const source = new Transform({ transform(chunk: Buffer, _encoding, cb) { hash.update(chunk); cb(null, chunk) } })
+  const sink = new Writable({ write(chunk: Buffer, _encoding, cb) {
+    size += chunk.length
+    if (size > limit) { cb(new Error('Распакованный индекс библиотек слишком большой.')); return }
+    chunks.push(chunk)
+    cb()
+  } })
+  await pipeline(createReadStream(src), source, createGunzip(), sink, { signal })
+  if (hash.digest('hex') !== sha256) throw new Error('Индекс библиотек изменился.')
+  return Buffer.concat(chunks, size)
+}
+
+async function stagedFiles(downloads: string, m: PackManifest, signal?: AbortSignal): Promise<Map<string, string>> {
+  const map = new Map<string, string>()
   for (const f of m.files) {
+    signal?.throwIfAborted()
     const n = f.path.slice('packages/'.length)
-    const s = await lstat(join(downloads, 'packages', n)).catch(() => null)
-    if (s?.isFile()) map.set(n, s.size)
+    const path = join(downloads, 'packages', n)
+    const s = await lstat(path).catch(() => null)
+    if (s?.isFile() && s.size === f.size) {
+      const hash = await hashFile(path, undefined, signal).catch(() => null)
+      if (hash === f.sha256) map.set(n, hash)
+    }
   }
+  signal?.throwIfAborted()
   return map
 }
 
 /** План установки по состоянию диска. */
-export async function makePlan(m: PackManifest, env: CliEnv): Promise<InstallPlan> {
+export async function makePlan(m: PackManifest, env: CliEnv, signal?: AbortSignal): Promise<InstallPlan> {
   const [dataIndexes, staged, freeData, freeStaging, hasLib] = await Promise.all([
-    readDataIndexes(env.data, m), stagedFiles(env.downloads, m), freeBytes(env.data), freeBytes(env.downloads),
-    lstat(join(env.data, 'library_index.json')).then((s) => s.isFile() && s.size > 1000).catch(() => false)
+    readDataIndexes(env.data, m), stagedFiles(env.downloads, m, signal), freeBytes(env.data), freeBytes(env.downloads),
+    validLibraryIndex(env.data)
   ])
   const installedTools = new Set<string>()
   for (const f of m.files) {
@@ -221,12 +288,15 @@ export async function makePlan(m: PackManifest, env: CliEnv): Promise<InstallPla
   return planInstall({ manifest: m, installed: env.installed, dataIndexes, staged, installedTools, hasLibraryIndex: hasLib, configuredUrls: env.urls, freeData, freeStaging, sameVolume: sameVolume(env.data, env.downloads) })
 }
 
-async function copyAtomic(src: string, dst: string): Promise<void> {
+async function copyAtomic(src: string, dst: string, sha256: string, signal: AbortSignal): Promise<void> {
   await mkdir(dirname(dst), { recursive: true })
-  const tmp = dst + '.avride-tmp'
-  await rm(tmp, { force: true })
-  await copyFile(src, tmp)
-  await rename(tmp, dst)
+  const tmp = dst + '.' + randomUUID() + '.avride-tmp'
+  try {
+    await copyFile(src, tmp, constants.COPYFILE_EXCL)
+    if (await hashFile(tmp, undefined, signal) !== sha256) throw new Error(`Файл ${basename(dst)} изменился.`)
+    signal.throwIfAborted()
+    await moveNoReplace(tmp, dst)
+  } finally { await rm(tmp, { force: true }) }
 }
 
 /**
@@ -239,7 +309,7 @@ export async function installFromPack(pack: FoundPack, deps: InstallDeps): Promi
   const stop = (): boolean => signal.aborted
   log('info', `Пакет ядра: ${m.title} ${m.version} (${pack.origin === 'bundled' ? 'встроенный в IDE' : pack.dir})\n`)
 
-  const plan = await makePlan(m, env)
+  const plan = await makePlan(m, env, signal)
   log('info', plan.reason + '\n')
   if (plan.action === 'skip') return 0
   if (plan.action === 'blocked') { log('stderr', plan.reason + '\n'); return 1 }
@@ -251,27 +321,70 @@ export async function installFromPack(pack: FoundPack, deps: InstallDeps): Promi
   if (stop()) return 130
 
   // 2. Индексы: копируем только если у пользователя нет подходящего (его собственные не затираем без нужды)
-  const copiedStaging: string[] = []
+  const copiedStaging: Array<{ dst: string; backup: string | null; published: Awaited<ReturnType<typeof lstat>> | null }> = []
+  const indexes: Array<{ dst: string; backup: string | null; published: Awaited<ReturnType<typeof lstat>> | null }> = []
+  let urlAttempted: string | null = null
+  let installed = false
+  const argumentsForIndex: { name: string; next: Buffer; previous: Buffer | null; limit: number }[] = []
+  const planIndex = async (name: string, next: Buffer, signature: Buffer | null, official: boolean, limit: number, url?: string): Promise<void> => {
+    const previous = await dataBytes(env.data, name, limit)
+    const previousSig = await dataBytes(env.data, name + '.sig', MAX_SIGNATURE_BYTES)
+    const receiptName = name + '.avride-index-source'
+    const receipt = url && !official ? await dataBytes(env.data, receiptName, 4096) : null
+    const receiptFor = (bytes: Buffer, sig: Buffer | null): string => JSON.stringify([url, digest(bytes), sig ? digest(sig) : null])
+    if (previous || previousSig) {
+      try {
+        if (official && previous && previousSig) verifyIndexSignature(previous, previousSig)
+        else if (official || !previous || !receipt || receipt.toString('utf8') !== receiptFor(previous, previousSig) || (previousSig && !signature)) throw new Error()
+      } catch { throw new Error(`В каталоге Arduino уже есть ${name} или его подпись. Не удалось подтвердить источник файла.`) }
+    }
+    argumentsForIndex.push({ name, next, previous, limit })
+    if (signature) argumentsForIndex.push({ name: name + '.sig', next: signature, previous: previousSig, limit: MAX_SIGNATURE_BYTES })
+    if (url && !official) argumentsForIndex.push({ name: receiptName, next: Buffer.from(receiptFor(next, signature)), previous: receipt, limit: 4096 })
+  }
   try {
-    for (const ix of plan.copyIndexes) {
+    for (const ix of m.indexes) {
       const n = indexFileName(ix.url)
-      log('info', `Индекс ${n}: копирую в каталог данных.\n`)
-      await copyAtomic(resolveInside(pack.dir, ix.file), join(env.data, n))
-      if (ix.sig) await copyAtomic(resolveInside(pack.dir, ix.sig.file), join(env.data, n + '.sig'))
+      const official = ix.url === OFFICIAL_INDEX_URL
+      const copy = plan.copyIndexes.includes(ix)
+      if (!official && !copy) continue
+      const next = await packBytes(pack.dir, ix, MAX_PACKAGE_INDEX_BYTES)
+      const sig = ix.sig ? await packBytes(pack.dir, ix.sig, MAX_SIGNATURE_BYTES) : null
+      if (official) {
+        if (!sig) throw new Error('В комплекте нет подписи официального индекса плат Arduino.')
+        verifyIndexSignature(next, sig)
+      }
+      if (!indexSatisfies(JSON.parse(next.toString('utf8').replace(/^\uFEFF/, '')), m, ix.url)) throw new Error(`Индекс ${n} не описывает архивы комплекта.`)
+      if (copy) await planIndex(n, next, sig, official, MAX_PACKAGE_INDEX_BYTES, ix.url)
     }
-    if (plan.copyLibraryIndex && m.libraryIndex) {
-      log('info', 'Индекс библиотек: распаковываю в каталог данных (без него arduino-cli пытается скачать его из интернета).\n')
-      const dst = join(env.data, 'library_index.json')
-      await mkdir(env.data, { recursive: true })
-      await rm(dst + '.avride-tmp', { force: true })
-      await pipeline(createReadStream(resolveInside(pack.dir, m.libraryIndex.file)), createGunzip(), createWriteStream(dst + '.avride-tmp'))
-      await rename(dst + '.avride-tmp', dst)
-      await copyAtomic(resolveInside(pack.dir, m.libraryIndex.sig.file), join(env.data, 'library_index.json.sig'))
+    if (m.libraryIndex) {
+      const path = await checkedPath(pack.dir, resolveInside(pack.dir, m.libraryIndex.file))
+      const next = await unpackLibraryIndex(path, m.libraryIndex.sha256, signal)
+      const sig = await packBytes(pack.dir, m.libraryIndex.sig, MAX_SIGNATURE_BYTES)
+      verifyIndexSignature(next, sig)
+      if (plan.copyLibraryIndex) await planIndex('library_index.json', next, sig, true, MAX_LIBRARY_INDEX_BYTES)
     }
-    if (plan.addUrl) {
-      log('info', 'Адрес пакетов нужно прописать в настройках arduino-cli, чтобы ядро было видно в менеджере и обновлялось:\n')
-      const c = await deps.runCli(['config', 'add', 'board_manager.additional_urls', plan.addUrl])
-      if (c !== 0) return c ?? 1
+    signal.throwIfAborted()
+    if (argumentsForIndex.length) await mkdir(env.data, { recursive: true })
+    for (const { name, next, previous, limit } of argumentsForIndex) {
+      const dst = await dataIndexPath(env.data, name)
+      await withFileLock(dst, async (path) => {
+        const check = async (): Promise<void> => {
+          signal.throwIfAborted()
+          const actual = await dataBytes(env.data, name, limit)
+          if (previous ? !actual?.equals(previous) : actual !== null) throw new Error(`Индекс ${name} изменился. Повторите установку.`)
+        }
+        await check()
+        const backup = previous ? dst + '.' + randomUUID() + '.avride-backup' : null
+        try {
+          if (backup) await copyFile(path, backup, constants.COPYFILE_EXCL)
+          await writeLocked(path, next, check, previous === null)
+          indexes.push({ dst, backup, published: await lstat(dst) })
+        } catch (error) {
+          if (backup) await rm(backup, { force: true })
+          throw error
+        }
+      })
     }
 
     // 3. Архивы в staging (копии, пакет остаётся нетронутым)
@@ -283,26 +396,69 @@ export async function installFromPack(pack: FoundPack, deps: InstallDeps): Promi
       i++
       const dst = join(env.downloads, 'packages', f.path.slice('packages/'.length))
       progress({ label: `Копирование архивов ${i} из ${plan.copyFiles.length}`, pct: total ? (done / total) * 100 : null })
-      await copyAtomic(resolveInside(pack.dir, f.path), dst)
-      copiedStaging.push(dst)
+      await mkdir(dirname(dst), { recursive: true })
+      const current = await lstat(dst).catch((e) => { if (!missing(e)) throw e; return null })
+      if (current && !current.isFile()) throw new Error('Архив в кэше должен быть обычным файлом.')
+      const backup = current ? dst + '.' + randomUUID() + '.avride-backup' : null
+      if (backup) await moveNoReplace(dst, backup)
+      const record = { dst, backup, published: null as Awaited<ReturnType<typeof lstat>> | null }
+      copiedStaging.push(record)
+      await copyAtomic(resolveInside(pack.dir, f.path), dst, f.sha256, signal)
+      record.published = await lstat(dst)
       done += f.size
     }
     log('info', `Скопировано архивов: ${plan.copyFiles.length}. Запускаю установку (интернет не нужен).\n`)
     progress({ label: 'Установка ядра', pct: null })
 
+    if (stop()) return 130
+    if (plan.addUrl) {
+      urlAttempted = plan.addUrl
+      const code = await deps.runCli(['config', 'add', 'board_manager.additional_urls', plan.addUrl])
+      if (code !== 0) return code ?? 1
+    }
+    if (stop()) return 130
     // 4. Обычная установка ядра: arduino-cli найдёт архивы в staging и проверит их контрольные суммы сам
     const code = await deps.runCli(plan.command)
-    return code ?? 1
+    installed = code === 0
+    return installed ? 0 : stop() ? 130 : code ?? 1
   } catch (e) {
     const err = e as NodeJS.ErrnoException
     const msg = err.code === 'ENOSPC' ? 'Закончилось место на диске. Освободите место и повторите.'
       : err.code === 'EACCES' || err.code === 'EPERM' ? `Нет прав на запись: ${err.path ?? ''}. Закройте программы, которые используют эту папку, и повторите.`
         : err.message
     log('stderr', msg + '\n')
-    return 1
+    return stop() ? 130 : 1
   } finally {
+    if (!installed && urlAttempted) {
+      await deps.rollbackUrl(urlAttempted).catch(() => log('stderr', 'Не удалось убрать добавленный адрес пакетов.\n'))
+    }
+    for (const { dst, backup, published } of indexes.reverse()) {
+      try {
+        if (installed) { if (backup) await rm(backup, { force: true }) }
+        else {
+          const current = await lstat(dst).catch(() => null)
+          const changed = published
+            ? !current || current.ino !== published.ino || current.mtimeMs !== published.mtimeMs || current.size !== published.size
+            : current !== null
+          if (changed) {
+            throw new Error('Индекс изменён другой программой.')
+          }
+          if (backup) await rename(backup, dst)
+          else await rm(dst, { force: true })
+        }
+      } catch { log('stderr', `Не удалось восстановить индекс ${basename(dst)}. ${backup ? 'Копия: ' + backup : ''}\n`) }
+    }
     // 5. Копии в staging больше не нужны (занимали бы двойной объём); пакет остаётся на месте
-    for (const p of copiedStaging) await rm(p, { force: true }).catch(() => { /* не страшно */ })
+    for (const { dst, backup, published } of copiedStaging.reverse()) {
+      try {
+        const actual = await lstat(dst).catch((e) => { if (!missing(e)) throw e; return null })
+        if (actual && published && actual.dev === published.dev && actual.ino === published.ino &&
+            actual.mtimeMs === published.mtimeMs && actual.size === published.size) await rm(dst)
+        if (backup) await moveNoReplace(backup, dst)
+      } catch {
+        if (backup) log('stderr', `Не удалось вернуть архив ${basename(dst)}. Копия: ${backup}\n`)
+      }
+    }
     if (copiedStaging.length) log('info', `Временные копии архивов удалены (${copiedStaging.length}).\n`)
   }
 }

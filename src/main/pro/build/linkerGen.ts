@@ -33,26 +33,56 @@ export function linkRegions(m: ProTarget['memory']): LinkRegion[] {
 
 export interface LinkerOptions { chip: string; stack?: number; heap?: number }
 
+export const EXTRA_RAM_INIT = 'src/avride_extra_ram.c'
+export const EXTRA_RAM_SOURCE = `/* Копирование начальных значений в дополнительные банки RAM. */
+#include <stdint.h>
+
+extern const uintptr_t __avride_ram_start[] __attribute__((weak));
+extern const uintptr_t __avride_ram_end[] __attribute__((weak));
+
+static void avride_init_extra_ram(void)
+{
+    for (const uintptr_t *row = __avride_ram_start; row < __avride_ram_end; row += 3) {
+        const uint8_t *from = (const uint8_t *)row[0];
+        volatile uint8_t *to = (volatile uint8_t *)row[1];
+        for (uintptr_t i = 0; i < row[2]; ++i) to[i] = from[i];
+    }
+}
+
+__attribute__((used, section(".avride_ram_init")))
+void (*const avride_ram_init_entry)(void) = avride_init_extra_ram;
+`
+
 export function generateLinkerScript(m: ProTarget['memory'], opt: LinkerOptions): string {
   const regions = linkRegions(m)
   const stack = opt.stack ?? 0x400
   const heap = opt.heap ?? 0x200
   const mem = regions.map((r) => `  ${r.name.padEnd(8)} (${r.attr}) : ORIGIN = ${hex(r.origin)}, LENGTH = ${r.length}`).join('\n')
-  const extra = regions.filter((r) => r.section).map((r) => `
+  const banks = regions.filter((r) => r.section)
+  const extra = banks.map((r) => `
   /* Своя память «${r.name}»: переменные с __attribute__((section("${r.section}"))) */
   ${r.section} :
   {
     . = ALIGN(4);
     *(${r.section})
-    *(${r.section}*)
+    *(${r.section}.*)
     . = ALIGN(4);
   } >${r.name} AT> FLASH
 `).join('')
+  const copyTable = banks.length ? `
+  .avride_ram_table (READONLY) :
+  {
+    . = ALIGN(4);
+    __avride_ram_start = .;
+${banks.map(({ section }) => `    LONG(LOADADDR(${section})); LONG(ADDR(${section})); LONG(SIZEOF(${section}));`).join('\n')}
+    __avride_ram_end = .;
+  } >FLASH
+` : ''
   return `/* Скрипт компоновки для ${opt.chip}: создан AVR IDE по карте памяти avride.project.json.
  * Область FLASH = ${hex(regions[0].origin)} + ${regions[0].length} байт, RAM = ${hex(regions[1].origin)} + ${regions[1].length} байт.
  * Файл можно править вручную: IDE его не перезаписывает, пока вы не запросите «Создать скрипт заново». */
 
-ENTRY(Reset_Handler)
+ENTRY(Reset_Handler)${banks.length ? '\nEXTERN(avride_ram_init_entry)' : ''}
 
 /* Вершина стека — конец RAM */
 _estack = ORIGIN(RAM) + LENGTH(RAM);
@@ -122,7 +152,7 @@ SECTIONS
   {
     . = ALIGN(4);
     PROVIDE_HIDDEN (__preinit_array_start = .);
-    KEEP (*(.preinit_array*))
+    ${banks.length ? 'KEEP (*(.avride_ram_init))\n    ' : ''}KEEP (*(.preinit_array*))
     PROVIDE_HIDDEN (__preinit_array_end = .);
     . = ALIGN(4);
   } >FLASH
@@ -162,7 +192,7 @@ SECTIONS
     . = ALIGN(4);
     _edata = .;
   } >RAM AT> FLASH
-${extra}
+${extra}${copyTable}
   /* Обнуляемые переменные */
   .bss :
   {
@@ -189,7 +219,7 @@ ${extra}
     . = ALIGN(8);
   } >RAM
 
-  .ARM.attributes 0 : { *(.ARM.attributes) }
+  ${banks.length ? 'ASSERT(DEFINED(avride_ram_init_entry), "Missing src/avride_extra_ram.c")\n  ' : ''}.ARM.attributes 0 : { *(.ARM.attributes) }
 }
 `
 }

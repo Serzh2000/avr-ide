@@ -10,19 +10,30 @@ import { ARTIFACTS, ROOT, ensureBuilt, launch } from './lib/app.mjs'
 
 const args = process.argv.slice(2)
 const full = args.includes('--full')
-const only = (args.find((a) => a.startsWith('--only='))?.slice(7) ?? (args.includes('--only') ? args[args.indexOf('--only') + 1] : '')).split(',').filter(Boolean)
+const onlyValue = args.find((a) => a.startsWith('--only='))?.slice(7) ?? (args.includes('--only') ? args[args.indexOf('--only') + 1] ?? '' : undefined)
+const only = onlyValue?.split(',').map((id) => id.trim()).filter(Boolean) ?? []
 
 const dir = join(ROOT, 'scripts', 'e2e', 'scenarios')
 const files = readdirSync(dir).filter((f) => f.endsWith('.mjs')).sort()
 const scenarios = []
 for (const f of files) scenarios.push((await import(pathToFileURL(join(dir, f)).href)).default)
+const unknown = only.filter((id) => !scenarios.some((s) => s.id === id))
+if (unknown.length || (onlyValue !== undefined && !only.length)) {
+  console.error(unknown.length ? `Неизвестные сценарии: ${unknown.join(', ')}` : 'После --only укажите сценарии через запятую.')
+  process.exit(2)
+}
 const chosen = scenarios.filter((s) => (only.length ? only.includes(s.id) : full || !s.full))
 
-try { ensureBuilt() } catch (e) { console.error(String(e.message)); process.exit(2) }
+try { if (chosen.some((s) => !s.missingPrerequisite)) ensureBuilt() } catch (e) { console.error(String(e.message)); process.exit(2) }
 mkdirSync(ARTIFACTS, { recursive: true })
 
 const results = []
 for (const s of chosen) {
+  if (s.missingPrerequisite) {
+    results.push({ s, status: 'SKIP', reason: s.missingPrerequisite })
+    console.log(`SKIP [${s.id}] ${s.title}\n       ${s.missingPrerequisite}`)
+    continue
+  }
   const t0 = Date.now()
   let app = null
   let status = 'OK'
@@ -41,16 +52,20 @@ for (const s of chosen) {
           await app.page.shot(join(ARTIFACTS, `${s.id}.png`))
         })(), 8000)
       } catch { /* окно недоступно */ }
-      writeFileSync(join(ARTIFACTS, `${s.id}.log`), `${reason}\n\n--- ошибки страницы ---\n${app.consoleErrors.join('\n')}\n\n--- вывод процесса ---\n${app.log()}\n`)
+      const buildLog = await withTimeout(app.page.eval('window.__avrStores?.useBuild?.getState().log.slice(-6000) ?? ""'), 2000).catch(() => '')
+      writeFileSync(join(ARTIFACTS, `${s.id}.log`), `${reason}\n\n--- ошибки страницы ---\n${app.consoleErrors.join('\n')}\n\n--- журнал сборки ---\n${buildLog}\n\n--- вывод процесса ---\n${app.log()}\n`)
     }
   } finally {
-    if (app) await app.close()
+    try { if (app) await app.close() } finally { s.cleanup?.() }
   }
   const sec = ((Date.now() - t0) / 1000).toFixed(1)
   results.push({ s, status, reason })
   console.log(`${status === 'OK' ? 'OK  ' : 'FAIL'} [${s.id}] ${s.title} (${sec} с)${reason ? '\n       ' + reason.split('\n').join('\n       ') : ''}`)
 }
 
-const bad = results.filter((r) => r.status !== 'OK')
-console.log(`\nИтого: ${results.length - bad.length} из ${results.length} успешно.` + (bad.length ? ` Упали: ${bad.map((r) => r.s.id).join(', ')}. Скриншоты и логи: ${ARTIFACTS}` : ''))
-process.exit(bad.length ? 1 : 0)
+const bad = results.filter((r) => r.status === 'FAIL')
+const skipped = results.filter((r) => r.status === 'SKIP')
+console.log(`\nИтого: ${results.length - bad.length - skipped.length} из ${results.length} успешно.` +
+  (skipped.length ? ` Пропущены: ${skipped.map((r) => r.s.id).join(', ')}.` : '') +
+  (bad.length ? ` Упали: ${bad.map((r) => r.s.id).join(', ')}. Скриншоты и логи: ${ARTIFACTS}` : ''))
+process.exit(bad.length || skipped.some((r) => only.includes(r.s.id)) ? 1 : 0)

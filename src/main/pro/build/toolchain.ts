@@ -1,3 +1,4 @@
+import { pipeline } from 'node:stream/promises'
 // Поиск arm-none-eabi-gcc и установка компилятора «одной кнопкой» в папку данных приложения.
 // Устанавливаемый пакет — xPack GNU Arm Embedded GCC (сборка Arm GNU Toolchain от проекта xPack): архив лежит в релизах GitHub,
 // контрольная сумма SHA-256 записана в коде ниже и совпадает с файлом .sha рядом с архивом в релизе; после скачивания сумма проверяется.
@@ -188,22 +189,18 @@ export async function installToolchain(h: InstallHooks, pkg: InstallPkg = TOOLCH
   }
   if (!res.ok || !res.body) throw new InstallError(`Сервер ответил ${res.status}. Повторите позже или скачайте архив вручную: ${pkg.url}`)
   const hash = createHash('sha256')
-  const out = createWriteStream(part)
   let got = 0
   try {
-    const reader = res.body.getReader()
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      hash.update(value)
-      got += value.length
-      if (!out.write(value)) await new Promise<void>((r) => out.once('drain', r))
-      h.progress('Скачивание компилятора ARM', Math.min(99, Math.floor((got / pkg.size) * 100)))
-    }
-    await new Promise<void>((r, j) => { out.end(() => r()); out.on('error', j) })
+    await pipeline(res.body, async function* (source) {
+      for await (const chunk of source) {
+        hash.update(chunk)
+        got += chunk.length
+        h.progress('Скачивание компилятора ARM', Math.min(99, Math.floor((got / pkg.size) * 100)))
+        yield chunk
+      }
+    }, createWriteStream(part), { signal: h.signal })
   } catch (e) {
-    out.destroy()
-    await rm(part, { force: true })
+    await rm(part, { force: true }).catch(() => undefined)
     if (h.signal.aborted) throw new InstallError('Установка отменена.')
     throw new InstallError('Скачивание прервалось: ' + (e instanceof Error ? e.message : String(e)))
   }

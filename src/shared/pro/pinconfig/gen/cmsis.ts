@@ -280,7 +280,7 @@ int clock_init(void)
 
 ${lines.join('\n')}
 
-    SystemCoreClock = CLOCK_SYSCLK_HZ;
+    SystemCoreClock = CLOCK_HCLK_HZ;
 
     /* USER CODE BEGIN clock_init_end */
 

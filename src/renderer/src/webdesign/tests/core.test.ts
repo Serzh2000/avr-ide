@@ -1,3 +1,5 @@
+import { pageBlockLimitError } from '../core/serialize'
+import { initLiteral } from '../core/cpp'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
@@ -9,6 +11,8 @@ import {
   escapeHtml, findBlock, generateCpp, generateCss, generateHtml, generateJs, generateSite, identProblem, isColor,
   moveBlock, parseProject, rawDelimiter, serializeProject, uniqueId, validate, hasErrors, WD_VERSION
 } from '../core/index'
+import { buildRuntime } from '../core/runtime'
+import { isValidOtaPath } from '../core/html'
 import type { Issue, WdProject } from '../core/index'
 import { checkHtml } from './htmlcheck'
 
@@ -36,6 +40,7 @@ function assertValidJs(src: string, what: string): void {
 
 function project(): WdProject {
   const p = createDefaultProject('esp32')
+  p.wifi.apPassword = 'test-panel-5678'
   p.variables = [{ name: 'led', type: 'bool', init: 'false' }]
   const sw = createBlock('switch', 'sw')
   sw.binding = { kind: 'var', variable: 'led', direction: 'both' }
@@ -49,6 +54,7 @@ for (const t of TEMPLATES) {
     test(`шаблон ${t.id}/${platform}: без ошибок валидатора, JS и HTML корректны`, () => {
       const p = t.build(platform)
       p.wifi.ssid = 'net'
+      p.wifi.apPassword = 'test-panel-5678'
       const issues = validate(p)
       assert.deepEqual(codes(issues, 'error'), [], issues.map((i) => i.message).join('\n'))
       const site = generateSite(p)
@@ -72,6 +78,7 @@ test('golden: шаблоны (ESP32)', () => {
   for (const t of TEMPLATES) {
     const p = t.build('esp32')
     p.wifi.ssid = 'net'
+    p.wifi.apPassword = 'test-panel-5678'
     p.wifi.password = 'password123'
     const site = generateSite(p)
     golden(`${t.id}.html`, site.html)
@@ -84,6 +91,7 @@ test('golden: C++ обвязка (ESP32 v3, ESP32 v2, ESP8266 send_P)', () => {
   const mk = (platform: 'esp32' | 'esp8266', tweak?: (p: WdProject) => void): WdProject => {
     const p = TEMPLATES[0].build(platform)
     p.wifi.ssid = 'net'
+    p.wifi.apPassword = 'test-panel-5678'
     p.wifi.password = 'password123'
     tweak?.(p)
     return p
@@ -92,6 +100,7 @@ test('golden: C++ обвязка (ESP32 v3, ESP32 v2, ESP8266 send_P)', () => {
   golden('relays_esp32_v2.h', generateCpp(mk('esp32', (p) => { p.device.ledcApi = 'v2' })).header)
   golden('relays_esp8266.h', generateCpp(mk('esp8266', (p) => { p.device.serveApi = 'send_P' })).header)
   const rgb = TEMPLATES[3].build('esp32')
+  rgb.wifi.apPassword = 'test-panel-5678'
   golden('rgb_esp32.h', generateCpp(rgb).header)
   golden('rgb_sketch.ino', generateCpp(rgb).sketch)
 })
@@ -106,6 +115,7 @@ test('golden: анализ pwm (ползунок на пин) ESP32 v3 и v2 / E
     const ad = createBlock('gauge', 'adc')
     ad.binding = { kind: 'pin', pin: platform === 'esp32' ? 32 : 17, direction: 'fromPin', mode: 'analog' }
     p.blocks[0].children.push(sl, ad)
+    p.wifi.apPassword = 'test-panel-5678'
     assert.deepEqual(codes(validate(p), 'error'), [])
     golden(`pwm_${platform}_${api}.h`, generateCpp(p).header)
   }
@@ -362,10 +372,10 @@ test('c++: протокол и структура обвязки', () => {
   assert.match(h, /AsyncWebSocket wd_ws\(WD_WS_PATH\)/)
   assert.match(h, /static const char WD_PAGE\[\] PROGMEM = R"WDPAGE\(<!DOCTYPE html>/)
   assert.match(h, /request->send\(200, "text\/html", \(const uint8_t\*\)WD_PAGE, WD_PAGE_LEN\)/)
-  assert.match(h, /else if \(key == "target"\)/)
+  assert.match(h, /if \(wd_key == "target"\)/)
   assert.match(h, /String scene = "home";/)
   assert.match(h, /float temp = 21\.5f;/)
-  assert.match(h, /wd_send\("temp", temp\)/)
+  assert.match(h, /wd_send\("temp", ::temp\)/)
   // скобки сбалансированы вне raw-строки
   const code = h.replace(/R"WDPAGE\([\s\S]*?\)WDPAGE"/, '""')
   for (const [o, c] of [['{', '}'], ['(', ')']] as const) {
@@ -377,4 +387,280 @@ test('c++: протокол и структура обвязки', () => {
   assert.match(h8, /WiFi\.hostname\(WD_HOSTNAME\)/)
   assert.match(h8, /digitalWrite\(5, \(!l\) \? HIGH : LOW\)/)
   assert.ok(!/ledc/.test(h8))
+})
+
+test('снимок WebSocket исключает переменные ввода и пароль при любой привязке', () => {
+  const p = TEMPLATES.find((t) => t.id === 'wifiportal')!.build('esp32')
+  const label = createBlock('text', 'secret-label')
+  label.binding = { kind: 'var', variable: 'wifi_pass', direction: 'toUi' }
+  p.blocks.push(label)
+  const { header } = generateCpp(p)
+  const snapshot = header.split('static String wd_state()')[1].split('static void wd_release')[0]
+  assert.doesNotMatch(snapshot, /wifi_(?:pass|ssid|save)/)
+  assert.doesNotMatch(header, /wd_prev_wifi_pass|wd_send\("wifi_pass"/)
+  assert.match(header, /strcmp\(key, "wifi_pass"\) == 0/)
+  assert.doesNotMatch(header, /wd_key == "wifi_pass"/)
+  assert.match(header, /::wifi_pass = std::move\(pass\); ::wifi_save = true;/)
+})
+
+test('реле запускается выключенным и отправляет подтверждённое состояние всем страницам', () => {
+  const p = TEMPLATES.find((t) => t.id === 'relays')!.build('esp32')
+  const { header } = generateCpp(p)
+  assert.match(header, /digitalWrite\(16, HIGH\);\n  pinMode\(16, OUTPUT\);\n  wd_wr_16\(String\("false"\)\);/)
+  assert.match(header, /wd_wr_16\(wd_val\); wd_send\("gpio16", wd_out_16 != 0\)/)
+  assert.match(header, /"k":"gpio16","in":1,"out":1/)
+})
+
+test('внешний unsigned long сериализуется без сужения кеша', () => {
+  const p = createDefaultProject('esp32')
+  p.variables.push({ name: 'ticks', type: 'int', init: '', external: true })
+  const sensor = createBlock('sensor', 'counter')
+  sensor.binding = { kind: 'var', variable: 'ticks', direction: 'toUi' }
+  p.blocks.push(sensor)
+  const { header } = generateCpp(p)
+  assert.match(header, /wd_json\(unsigned long v\)/)
+  assert.match(header, /decltype\(\+::ticks\) wd_prev_ticks/)
+  assert.match(header, /wd_send\("ticks", ::ticks\)/)
+})
+
+test('привод принимает одно направление от одного клиента и ждёт паузу с выключенными выходами', () => {
+  const p = TEMPLATES.find((t) => t.id === 'curtains')!.build('esp32')
+  const restored = parseProject(serializeProject(p))
+  assert.ok(restored.ok)
+  const { header } = generateCpp(restored.project)
+  assert.match(header, /wd_driveCommand\(1, wd_client, wd_at/)
+  assert.match(header, /wd_driveCommand\(-1, wd_client, wd_at/)
+  assert.match(header, /wd_gpioOff\(wd_gpioLeases\[0\]\);\s*wd_gpioOff\(wd_gpioLeases\[1\]\);/)
+  assert.match(header, /esp_timer_start_periodic\(timer, 10000\)/)
+  assert.match(header, /wd_now - wd_driveOffAt < 1000UL/)
+  assert.match(header, /wd_lease\.client && wd_client != wd_lease\.client/)
+  assert.match(header, /wd_now - wd_lease\.at >= WD_HOLD_TIMEOUT_MS/)
+  assert.match(header, /WD_DISCONNECT\) \{\s*wd_release\(wd_now, wd_frame\.client\)/)
+  assert.match(header, /setInterval\(function \(\) \{ if \(!send\(c\.k, true, true\)\) up\(\); \}, 250\)/)
+})
+
+test('снимки и присваивания идут из wdLoop, имя val остаётся доступным', () => {
+  const p = createDefaultProject('esp32')
+  p.variables.push({ name: 'val', type: 'int', init: '0' })
+  const input = createBlock('input', 'value')
+  input.binding = { kind: 'var', direction: 'both', variable: 'val' }
+  p.blocks.push(input)
+  const { header } = generateCpp(p)
+  assert.match(header, /wd_setInteger\(wd_val, ::val, wd_hold\)/)
+  assert.match(header, /wd_ws\.text\(wd_frame\.client, wd_state\(\)\)/)
+  const callback = header.split('static void wd_onEvent')[1].split('static void wd_ack')[0]
+  assert.doesNotMatch(callback, /wd_apply|wd_state|::val/)
+  assert.match(callback, /wd_enqueue\(WD_COMMAND/)
+  assert.match(header, /void wdLoop\(\) \{[\s\S]*?wd_dispatch\(\)/)
+})
+
+test('резервная сеть требует включения и отдельного пароля, WebSocket проверяет вход', () => {
+  const p = createDefaultProject('esp32')
+  p.wifi.ssid = 'test-home'
+  assert.doesNotMatch(generateCpp(p).header, /WiFi\.softAP\(/)
+  p.wifi.fallbackAp = true
+  assert.ok(has(validate(p), 'ap-fallback'))
+  assert.doesNotMatch(generateCpp(p).header, /WiFi\.softAP\(/)
+  p.wifi.apPassword = 'own-password-123'
+  assert.equal(has(validate(p), 'ap-fallback'), false)
+  const parsed = parseProject(serializeProject(p))
+  assert.ok(parsed.ok && parsed.project.wifi.fallbackAp)
+  const { header } = generateCpp(p)
+  assert.match(header, /if \(!WiFi\.softAP\(WD_AP_SSID, WD_AP_PASS\)\) return;/)
+  assert.match(header, /wd_ws\.addMiddleware\(wd_socketAccess\)/)
+  assert.match(header, /request->authenticate\("avride", WD_AP_PASS,/)
+  assert.match(header, /getHeader\("Origin"\)/)
+})
+
+test('OTA принимает только локальный путь с одной начальной косой чертой', () => {
+  assert.equal(isValidOtaPath('/update'), true)
+  for (const path of ['//other-host/upload', '/\\other-host/a', '/a/../update', 'http://device/upload']) {
+    assert.equal(isValidOtaPath(path), false, path)
+  }
+  const p = createDefaultProject()
+  p.blocks.push(createBlock('ota', 'ota'))
+  assert.match(generateJs(p), /target\.origin !== location\.origin/)
+})
+
+test('поле считает размер сообщения в UTF-8 и показывает ответ устройства', () => {
+  const p = createDefaultProject()
+  p.variables.push({ name: 'dev_name', type: 'String', init: '' })
+  const input = createBlock('textarea', 'message')
+  input.binding = { kind: 'var', variable: 'dev_name', direction: 'fromUi' }
+  p.blocks.push(input)
+  const events = new Map<string, () => void>()
+  const sent: Array<{ t: string; k: string; n: number; v: string }> = []
+  const msg = { textContent: '', setAttribute: () => undefined }
+  const field = {
+    value: '', insertAdjacentElement: (_where: string, node: unknown) => assert.equal(node, msg),
+    addEventListener: (name: string, fn: () => void) => { events.set(name, fn) }
+  }
+  let socket!: { onopen: () => void; onmessage: (ev: { data: string }) => void }
+  function WebSocket(this: typeof socket & { send: (body: string) => void }): void {
+    socket = this
+    this.send = (body) => sent.push(JSON.parse(body))
+  }
+  vm.runInNewContext(generateJs(p), {
+    document: {
+      documentElement: { getAttribute: () => null }, addEventListener: () => undefined,
+      createElement: () => msg, getElementById: (id: string) => id === 'b_message' ? { querySelector: () => field } : null
+    },
+    location: { protocol: 'http:', host: 'test' }, WebSocket, TextEncoder,
+    window: {}, setTimeout: () => 1, clearTimeout: () => undefined
+  })
+  socket.onopen()
+  field.value = 'я'.repeat(250)
+  events.get('change')?.()
+  assert.equal(sent.length, 0)
+  assert.match(msg.textContent, /длинный текст/)
+  field.value = 'Моё устройство'
+  events.get('change')?.()
+  assert.equal(sent[0]?.v, field.value)
+  socket.onmessage({ data: JSON.stringify({ t: 'ack', n: sent[0].n, ok: true }) })
+  assert.match(msg.textContent, /приняло значение/)
+})
+
+test('после чтения остаются все сохранённые страницы', () => {
+  const p = createDefaultProject('esp32')
+  p.pages = Array.from({ length: 24 }, (_, i) => ({ id: 'page' + i, title: 'Страница ' + i }))
+  const block = createBlock('heading', 'last-heading')
+  block.page = 'page23'
+  p.blocks.push(block)
+  const restored = parseProject(serializeProject(p))
+  assert.ok(restored.ok)
+  assert.deepEqual(restored.project.pages, p.pages)
+  assert.equal(findBlock(restored.project, block.id)?.page, 'page23')
+})
+
+test('джойстик отменяет отложенное движение при каждом способе отпускания', () => {
+  for (const release of ['pointerup', 'pointercancel', 'lostpointercapture', 'capture-error']) {
+    const sent: string[] = []
+    const listeners = new Map<string, (event?: { clientX: number; clientY: number; pointerId: number }) => void>()
+    const timers = new Map<number, () => void>()
+    let timerId = 0
+    const joystick = {
+      addEventListener: (name: string, fn: () => void) => listeners.set(name, fn),
+      getBoundingClientRect: () => ({ width: 100, left: 0, top: 0 }),
+      setPointerCapture: () => { if (release === 'capture-error') throw new Error('Указатель отпущен') },
+      removeAttribute: () => undefined
+    }
+    const block = { querySelector: (selector: string) => selector.includes('"j"') ? joystick : { style: {} } }
+    const script = buildRuntime(new Set(['pad']), false, JSON.stringify({
+      b: [{ i: 'b_pad', t: 'pad', k: 'steer', in: 1, rel: '0,0' }]
+    }), true).replace('var isOpen = false;', 'var isOpen = true;')
+      .replace(/function transmit\(t, k, v, done\) \{[^\n]+/, 'function transmit(t, k, v) { record(t, v); }')
+    vm.runInNewContext(script, {
+      document: {
+        documentElement: {}, addEventListener: () => undefined,
+        getElementById: (id: string) => id === 'b_pad' ? block : null
+      },
+      window: { addEventListener: () => undefined },
+      setInterval: (fn: () => void) => { timers.set(++timerId, fn); return timerId },
+      clearInterval: (id: number) => timers.delete(id),
+      record: (type: string, value: string) => { assert.equal(type, 'pad'); sent.push(value) }
+    })
+    listeners.get('pointerdown')!({ clientX: 100, clientY: 50, pointerId: 1 })
+    if (release === 'capture-error') {
+      assert.deepEqual(sent, [])
+      assert.equal(timers.size, 0)
+      continue
+    }
+    listeners.get('pointermove')!({ clientX: 75, clientY: 50, pointerId: 1 })
+    assert.equal(timers.size, 1)
+    for (const fn of timers.values()) fn()
+    listeners.get(release)!()
+    assert.equal(timers.size, 0)
+    for (const fn of timers.values()) fn()
+    assert.deepEqual(sent, ['100,0', '50,0', '0,0'], release)
+  }
+})
+
+test('разная полярность на выходе привода останавливает генерацию', () => {
+  const p = TEMPLATES.find((t) => t.id === 'curtains')!.build('esp32')
+  p.wifi.apPassword = 'test-curtain-panel'
+  const copy = createBlock('button', 'other-open')
+  copy.binding = { kind: 'pin', mode: 'digital', direction: 'toPin', pin: 25, invert: false }
+  p.blocks.unshift(copy)
+  const issues = validate(p)
+  assert.ok(has(issues, 'pin-polarity'))
+  assert.ok(has(issues, 'drive-pins'))
+  assert.match(generateCpp(p).header, /#error .*полярность/)
+})
+
+test('пульт STA защищает страницу и WebSocket и запускается после позднего получения адреса', () => {
+  const p = project()
+  p.wifi.mode = 'sta'
+  const { header } = generateCpp(p)
+  assert.match(header, /wd_ws\.addMiddleware\(wd_socketAccess\)/)
+  assert.match(header, /if \(!wd_authenticated\(request\)\) return;/)
+  assert.match(header, /if \(!wd_serverStarted && WiFi.status\(\) == WL_CONNECTED && WiFi.localIP\(\) != IPAddress/)
+  assert.match(header, /if \(wd_serverStarted\) return;\n  wd_serverStarted = true;/)
+})
+
+test('портал блокирует открытую AP и передаёт пару для применения одной командой', () => {
+  const p = TEMPLATES.find((t) => t.id === 'wifiportal')!.build('esp32')
+  assert.ok(has(validate(p), 'wifi-portal'))
+  assert.match(generateCpp(p).header, /#error .*защищённая точка доступа/)
+  p.wifi.apPassword = 'test-setup-785'
+  assert.equal(has(validate(p), 'wifi-portal'), false)
+  assert.match(generateSite(p).js, /transmit\('wifi', c.key, \[s.value, p.value\], function/)
+  const header = generateCpp(p).header
+  assert.match(header, /if \(strcmp\(key\.c_str\(\), ".*"\) == 0 && !::wifi_save\) \{ ::wifi_ssid = std::move\(ssid\); ::wifi_pass = std::move\(pass\); ::wifi_save = true;/)
+  assert.match(header, /wd_applyWifi\(wd_message\)[\s\S]*wd_ack\(wd_frame.client, wd_seq, wd_ok\)/)
+})
+
+test('крестовина снимает команду владельца при отключении или таймауте', () => {
+  const p = TEMPLATES.find((t) => t.id === 'robotcar')!.build('esp32')
+  p.wifi.apPassword = 'robot-test-panel'
+  const pad = allBlocks(p).find((b) => b.id === 'pad_dir')!
+  pad.props.releaseValue = 'idle'
+  const header = generateCpp(p).header
+  assert.match(header, /wd_renew\(wd_lease_drive, wd_client, wd_at, wd_val != "idle"\)/)
+  assert.match(header, /wd_expired\(wd_lease_drive, wd_now, wd_client\).*::drive = String\("idle"\)/)
+})
+
+test('начальные числа C++ остаются десятичными и поддерживают экспоненту', () => {
+  assert.equal(initLiteral({ name: 'n', type: 'int', init: '08' }), '8')
+  assert.equal(initLiteral({ name: 'n', type: 'int', init: '010' }), '10')
+  assert.equal(initLiteral({ name: 'n', type: 'float', init: '1e21' }), '1e+21f')
+  const p = createDefaultProject()
+  p.variables.push({ name: 'n', type: 'int', init: '2147483648' })
+  assert.ok(has(validate(p), 'var-init'))
+})
+
+test('лимит в редакторе и при чтении совпадает для 600 и 601 блока', () => {
+  const p = createDefaultProject()
+  p.blocks = Array.from({ length: 600 }, (_, i) => createBlock('text', 'item' + i))
+  assert.equal(pageBlockLimitError(p.blocks), null)
+  assert.equal(parseProject(serializeProject(p)).ok, true)
+  p.blocks.push(createBlock('text', 'overflow'))
+  assert.match(pageBlockLimitError(p.blocks) ?? '', /600/)
+  assert.equal(parseProject(serializeProject(p)).ok, false)
+})
+
+test('пароль защищает STA с одной телеметрией, WebSocket отклоняет лишнего клиента', () => {
+  const p = createDefaultProject('esp32')
+  p.wifi.mode = 'sta'
+  p.wifi.ssid = 'net'
+  p.wifi.apPassword = 'telemetry-panel'
+  const { header } = generateCpp(p)
+  assert.match(header, /wd_ws\.addMiddleware\(wd_socketAccess\)/)
+  assert.match(header, /wd_ws\.addMiddleware\(wd_socketCapacity\)/)
+  assert.match(header, /request->send\(503\)/)
+  assert.match(header, /setCloseClientOnQueueFull\(true\)/)
+  assert.match(header, /part->size != info->index/)
+  assert.doesNotMatch(header, /wd_ws\.cleanupClients/)
+})
+
+test('выход с удержанием и обычным переключателем требует развести привязки', () => {
+  const p = createDefaultProject('esp32')
+  p.wifi.apPassword = 'pin-panel'
+  for (const [type, id] of [['button', 'hold'], ['switch', 'switch']] as const) {
+    const b = createBlock(type, id)
+    b.binding = { kind: 'pin', pin: 34, mode: 'digital', direction: 'toPin' }
+    p.blocks.push(b)
+  }
+  const issues = validate(p, undefined, false, 'esp32:esp32:esp32')
+  assert.deepEqual(issues.filter((issue) => issue.code === 'hold-set-conflict').map((issue) => issue.blockId), ['hold', 'switch'])
+  assert.ok(issues.some((issue) => issue.code === 'pin-input-only' && issue.severity === 'error'))
 })

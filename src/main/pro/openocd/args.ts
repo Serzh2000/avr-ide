@@ -10,11 +10,12 @@ import type { ProgrammerKind } from '../../../shared/pro/programmers'
 export type ResetMode = 'normal' | 'under-reset'
 
 export interface OpenOcdBase {
-  /** Каталог tcl-скриптов OpenOCD (-s); если не задан, OpenOCD ищет сам */
+  /** Проверенный каталог скриптов OpenOCD (-s) */
   scripts?: string
   /** Целевой файл, например «target/stm32f1x.cfg» */
   target: string
   /** Тип программатора (по умолчанию ST-Link) */
+  interfaceFile?: string
   programmer?: ProgrammerKind
   /** Серийный номер программатора (если подключено несколько) */
   serial?: string
@@ -31,10 +32,17 @@ export function tclPath(p: string): string {
   return '{' + p.replace(/\\/g, '/') + '}'
 }
 
+const knownTargets = new Set(listChips().map((chip) => 'target/' + chip.files.openocd))
+
+export function knownTarget(value: string): string | null {
+  const target = value.startsWith('target/') ? value : 'target/' + value
+  return knownTargets.has(target) ? target : null
+}
+
 /** Цель OpenOCD: поле проекта, иначе из базы чипов (stm32f103c8 → stm32f1x.cfg). */
 export function pickTarget(project: ProProject): string | null {
   const t = project.programmer.openocdTarget
-  if (t) return /^target\//.test(t) || /[\\/]/.test(t) ? t.replace(/\\/g, '/') : 'target/' + t
+  if (t) return knownTarget(t)
   const name = project.target.chip.toLowerCase()
   const chip = listChips().filter((c) => name.startsWith(c.id)).sort((a, b) => b.id.length - a.id.length)[0] ?? getChip(name)
   return chip ? 'target/' + chip.files.openocd : null
@@ -45,7 +53,7 @@ export function baseArgs(o: OpenOcdBase): string[] {
   const a: string[] = []
   if (o.scripts) a.push('-s', o.scripts.replace(/\\/g, '/'))
   const spec = PROGRAMMERS[o.programmer ?? DEFAULT_PROGRAMMER]
-  a.push('-f', spec.interfaceFile, '-c', spec.transportCmd)
+  a.push('-f', (o.interfaceFile ?? spec.interfaceFile).replace(/\\/g, '/'), '-c', spec.transportCmd)
   if (o.serial) {
     if (!/^[0-9A-Za-z_-]{1,64}$/.test(o.serial)) throw new Error('Недопустимый серийный номер программатора.')
     a.push('-c', `adapter serial ${o.serial}`)
@@ -72,6 +80,7 @@ export interface ProgramOptions extends OpenOcdBase {
   address?: string
   verify?: boolean
   reset?: boolean
+  chipIdentity?: ChipIdentity
 }
 
 export function programArgs(o: ProgramOptions): string[] {
@@ -83,12 +92,30 @@ export function programArgs(o: ProgramOptions): string[] {
     addr = ' ' + o.address
   }
   const cmd = `program ${tclPath(o.file)}${addr}${o.verify === false ? '' : ' verify'}${o.reset === false ? '' : ' reset'} exit`
-  return [...baseArgs(o), '-c', cmd]
+  const ports = ['-c', 'tcl_port disabled', '-c', 'telnet_port disabled', '-c', 'gdb_port disabled']
+  return [...baseArgs(o), ...(o.chipIdentity ? ports : []), '-c', o.chipIdentity ? ['init', 'reset halt', chipCheck(o.chipIdentity), cmd].join('\n') : cmd]
 }
 
-/** Полное стирание Flash: остановка ядра и стирание всех секторов банка 0 (общая команда, не зависит от семейства). */
-export function eraseArgs(o: OpenOcdBase): string[] {
-  return [...baseArgs(o), '-c', 'init', '-c', 'reset halt', '-c', 'flash erase_sector 0 0 last', '-c', 'exit']
+/** Стираем все банки внутренней Flash текущей цели в одном сеансе OpenOCD. */
+export const ERASE_COMPLETE = 'AVRIDE_FLASH_ERASED'
+export function eraseArgs(o: OpenOcdBase, chipIdentity?: ChipIdentity): string[] {
+  const erase = [
+    ...(chipIdentity ? [chipCheck(chipIdentity)] : []),
+    'set banks {}',
+    'set cpu [target current]',
+    'foreach bank [flash list] {',
+    '  set address [dict get $bank base]',
+    '  set driver [dict get $bank driver]',
+    '  if {[dict get $bank target] eq $cpu && $address >= 0x08000000 && $address < 0x09000000 && [string match stm32* $driver]} {',
+    '    lappend banks [dict get $bank name]',
+    '  }',
+    '}',
+    'if {[llength $banks] == 0} { error {Internal STM32 flash banks not found} }',
+    'foreach bank $banks { flash erase_sector $bank 0 last }',
+    `echo ${ERASE_COMPLETE}`
+  ].join('\n')
+  return [...baseArgs(o), '-c', 'tcl_port disabled', '-c', 'telnet_port disabled', '-c', 'gdb_port disabled',
+    '-c', 'init', '-c', 'reset halt', '-c', erase, '-c', 'exit']
 }
 
 /** GDB-сервер: порт выбирает вызывающий; telnet и tcl отключены (лишние порты не нужны). */
@@ -103,13 +130,6 @@ export function probeCheckArgs(o: OpenOcdBase): string[] {
 
 /** Тип программатора проекта (старые файлы без поля — ST-Link). */
 export const projectProgrammer = (project: ProProject): ProgrammerKind => normalizeProgrammerKind(project.programmer.kind)
-
-/** Файлы настроек OpenOCD, которых не хватает в папке scripts (interface/… и target/…). Пустой массив — всё на месте. */
-export function missingScripts(scripts: string | undefined, kind: ProgrammerKind, target: string, exists: (p: string) => boolean): string[] {
-  if (!scripts) return [] // каталог не найден рядом с программой: OpenOCD ищет скрипты сам
-  const root = scripts.replace(/\\/g, '/').replace(/\/+$/, '')
-  return [PROGRAMMERS[kind].interfaceFile, target.replace(/\\/g, '/')].filter((f) => !exists(root + '/' + f))
-}
 
 export interface SwoOptions { port: number; /** Частота ядра (TRACECLKIN), Гц */ traceClockHz: number; /** Скорость вывода SWO, Гц */ swoHz: number }
 
@@ -134,4 +154,39 @@ export function swoArgs(o: OpenOcdBase, s: SwoOptions): string[] {
     '-c', cfg,
     '-c', 'init', '-c', 'itm port 0 on'
   ]
+}
+
+export interface ChipIdentity { idAddress: number; sizeAddress: number; devId: number; flashKB: number }
+export const CHIP_MATCH = 'AVRIDE_CHIP_MATCH'
+
+// Адреса регистров DBGMCU и FLASHSIZE из драйверов внутренней Flash OpenOCD.
+const chipRegisters: Record<string, readonly [number, number]> = {
+  STM32F0: [0x40015800, 0x1ffff7cc],
+  STM32F1: [0xe0042000, 0x1ffff7e0],
+  STM32F3: [0xe0042000, 0x1ffff7cc],
+  STM32F4: [0xe0042000, 0x1fff7a22],
+  STM32G4: [0xe0042000, 0x1fff75e0],
+  STM32H7: [0x5c001000, 0x1ff1e880],
+  STM32L0: [0x40015800, 0x1ff8007c],
+  STM32L1: [0xe0042000, 0x1ff800cc],
+  STM32L4: [0xe0042000, 0x1fff75e0]
+}
+
+export function chipIdentityFor(project: ProProject): ChipIdentity {
+  const name = project.target.chip.toLowerCase()
+  const chip = listChips().find((c) => c.name.toLowerCase() === name || c.id === name)
+  const registers = chip && chipRegisters[chip.family]
+  if (!chip || !registers || !/^DIE[0-9a-f]{3}$/i.test(chip.dieId)) {
+    throw new Error('IDE не умеет проверить этот контроллер. Запись Flash остановлена.')
+  }
+  return { idAddress: registers[0], sizeAddress: registers[1], devId: parseInt(chip.dieId.slice(3), 16), flashKB: chip.flashKB }
+}
+
+function chipCheck(chip: ChipIdentity): string {
+  return [
+    `set avride_id [lindex [read_memory 0x${chip.idAddress.toString(16)} 32 1] 0]`,
+    `set avride_size [lindex [read_memory 0x${chip.sizeAddress.toString(16)} 16 1] 0]`,
+    `if {($avride_id & 0xfff) != 0x${chip.devId.toString(16)} || $avride_size != ${chip.flashKB}} { error AVRIDE_WRONG_CHIP }`,
+    `echo ${CHIP_MATCH}`
+  ].join('\n')
 }

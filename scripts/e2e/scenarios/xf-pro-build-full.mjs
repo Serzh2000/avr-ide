@@ -35,8 +35,9 @@ export default {
   timeout: 600000,
   title: '[full] Pro: настоящая сборка F103C8 / F411RE / G474RE — .elf/.bin/.hex, размеры, ошибки в «Проблемах», повторная сборка без работы',
   env: GCC ? { AVRIDE_PRO_GCC: GCC } : {},
+  missingPrerequisite: GCC && existsSync(join(GCC, 'arm-none-eabi-gcc' + (process.platform === 'win32' ? '.exe' : '')))
+    ? null : 'Укажите папку bin установленного компилятора в AVRIDE_E2E_GCC.',
   async run({ page, sketchbook, log }) {
-    if (!GCC) { log('AVRIDE_E2E_GCC не задана (папка bin компилятора) — сценарий пропущен'); return }
     await page.waitExists('[data-testid=start-screen]')
 
     for (const [i, c] of CHIPS.entries()) {

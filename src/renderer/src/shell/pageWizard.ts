@@ -6,16 +6,20 @@ import { useProject } from './project'
 
 interface State {
   /** Мастер открыт; prefer — с какого конструктора начинать (null — мастер спросит). */
-  open: { prefer: PageKind | null } | null
+  open: { prefer: PageKind | null; revision: number } | null
   openWizard: (prefer?: PageKind | null) => void
   close: () => void
 }
 
 export const usePageWizard = create<State>((set) => ({
   open: null,
-  openWizard: (prefer = null) => set({ open: { prefer } }),
+  openWizard: (prefer = null) => set({ open: { prefer, revision: useProject.getState().projectRevision } }),
   close: () => set({ open: null })
 }))
+
+useProject.subscribe((state, previous) => {
+  if (state.projectRevision !== previous.projectRevision) usePageWizard.getState().close()
+})
 
 /** Какая страница уже есть у проекта: подключённая важнее, потом непустая. */
 export function existingPage(): PageKind | null {

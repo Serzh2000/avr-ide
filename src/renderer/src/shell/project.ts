@@ -3,6 +3,8 @@ import { create } from 'zustand'
 import type { ProjectInfo, RecentItem, TreeNode } from '../../../main/files/types'
 import type { CliResult } from '../../../main/cli/types'
 import type { ProTemplate } from '../../../main/pro/project/scaffold'
+import { BLOCKS_PENDING_FILE, blocksSketchDiffers, interruptedBlocksSave, parseSavedBlocks } from '../blocks/save'
+import { BLOCKS_FILE } from '../blocks/core/starter'
 import { useBuild } from '../build/useBuild'
 import { confirmDialog } from './dialogs'
 import { useUi } from './ui'
@@ -13,10 +15,13 @@ import type { UtilityTab } from './ui'
 export type TabKind = UtilityTab | 'file' | 'ref' | 'ui' | 'web' | 'blocks' | 'settings' | 'example' | 'pins'
 export interface Tab { id: string; kind: TabKind; path?: string }
 export interface Doc { content: string; saved: string; mtime: number; editRevision?: number }
+type CreateProjectResult = { kind: 'created'; revision: number } | { kind: 'cancelled' } | { kind: 'error'; error: string }
 export interface Reveal { path: string; line: number; column?: number; nonce: number }
 
 interface ProjectStore {
+  switchingProject: boolean
   root: string | null
+  projectRevision: number
   name: string
   kind: ProjectInfo['kind'] | null
   mainFile: string | null
@@ -37,8 +42,8 @@ interface ProjectStore {
   pickOpen: () => Promise<void>
   pickOpenFile: () => Promise<void>
   openRecent: (path: string) => Promise<void>
-  /** Мастер: создаёт проект с выбранной платой и открывает его. Возвращает текст ошибки или null. */
-  createProject: (name: string, parent: string | undefined, fqbn: string | null) => Promise<string | null>
+  /** Мастер: создаёт проект с выбранной платой и открывает его. */
+  createProject: (name: string, parent: string | undefined, fqbn: string | null) => Promise<CreateProjectResult>
   createStm32Project: (name: string, parent: string | undefined, chip: string, template: ProTemplate) => Promise<CliResult<{ needsSupport: boolean } | null>>
   /** Копирует пример в папку скетчей под именем и открывает его как проект. Возвращает текст ошибки или null. */
   openExample: (id: string, name: string) => Promise<string | null>
@@ -54,7 +59,7 @@ interface ProjectStore {
 
   setContent: (path: string, content: string) => void
   saveFile: (path: string) => Promise<boolean>
-  saveAll: () => Promise<boolean>
+  saveAll: (skipBlocks?: boolean) => Promise<boolean>
   hasDirty: () => boolean
   confirmDiscard: () => Promise<boolean>
 
@@ -68,16 +73,31 @@ const fail = (text: string): void => useUi.getState().notify(text)
 
 /** Плата, уже записанная в sketch.yaml (или выбранная при открытии проекта). */
 let projectFqbn = ''
-let flushProjectDrafts: (() => Promise<boolean>) | undefined
-let blocksDraft: { flush: () => Promise<boolean>; hasDirty: () => boolean } | undefined
+let boardSelection = 0
+const projectDraftFlushers = new Set<() => Promise<boolean>>()
+let blocksDraft: { flush: () => Promise<boolean>; forBuild?: () => Promise<boolean>; hasDirty: () => boolean } | undefined
+
+export function checkOpenBlocksBeforeBuild(): Promise<boolean> | undefined {
+  return blocksDraft?.forBuild?.()
+}
 
 export function setProjectDraftFlusher(flush: () => Promise<boolean>): void {
-  flushProjectDrafts = flush
+  projectDraftFlushers.add(flush)
 }
 
 export function registerBlocksDraft(draft: NonNullable<typeof blocksDraft>): () => void {
   blocksDraft = draft
   return () => { if (blocksDraft === draft) blocksDraft = undefined }
+}
+
+async function closeBlocksDraft(): Promise<boolean | 'discard'> {
+  const draft = blocksDraft
+  if (!draft || await draft.flush() || !draft.hasDirty()) return true
+  return (await confirmDialog({
+    title: 'Закрыть блоки без сохранения?',
+    message: 'Последние изменения блоков будут потеряны.',
+    buttons: [{ id: 'discard', label: 'Не сохранять', kind: 'danger' }, { id: 'cancel', label: 'Отмена' }]
+  })) === 'discard' ? 'discard' : false
 }
 
 export const isDirty = (d: Doc | undefined): boolean => !!d && d.content !== d.saved
@@ -129,20 +149,39 @@ export const useProject = create<ProjectStore>((set, get) => {
   }
 
   const applyProject = async (info: ProjectInfo, openPath?: string | null): Promise<void> => {
+    if (info.revision <= get().projectRevision) return
     reset()
+    const opened = session
     // Плата проекта из sketch.yaml становится выбранной сверху (без записи обратно)
     projectFqbn = info.fqbn ?? useUi.getState().fqbn
     useUi.getState().set({ fqbn: projectFqbn, port: info.kind === 'arduino' ? info.port ?? '' : '' })
-    set({ root: info.root, name: info.name, kind: info.kind, mainFile: info.mainFile })
+    set({ root: info.root, projectRevision: info.revision, name: info.name, kind: info.kind, mainFile: info.mainFile })
     await get().refreshTree()
+    if (opened !== session) return
     if (info.mainFile) await loadDoc(info.mainFile)
+    if (opened !== session) return
     const first = openPath ?? info.mainFile
     if (first) await get().openFile(first)
     void get().refreshRecent()
+    if (info.warning) fail(info.warning)
+    if (info.kind === 'arduino' && info.mainFile) {
+      const file = get().tree.find((entry) => !entry.dir && entry.name === BLOCKS_FILE)
+      const doc = get().docs[info.mainFile]
+      if (doc) {
+        const pendingPath = info.root + (info.root.includes('\\') ? '\\' : '/') + BLOCKS_PENDING_FILE
+        const [r, pending] = await Promise.all([file && window.api.fs.read(file.path), window.api.fs.read(pendingPath)])
+        const json = r?.ok ? r.data.content : null
+        const differs = await blocksSketchDiffers(parseSavedBlocks(json), doc.content)
+          || await interruptedBlocksSave(pending.ok ? pending.data.content : null, json, doc.content)
+        if (differs && get().root === info.root) fail('Блоки и код скетча различаются. Откройте «Блоки» и выберите, какую версию оставить.')
+      }
+    }
   }
 
   return {
-    root: null, name: '', kind: null, mainFile: null, tree: [], docs: {}, tabs: [], activeId: null,
+    switchingProject: false,
+    root: null,
+    projectRevision: 0, name: '', kind: null, mainFile: null, tree: [], docs: {}, tabs: [], activeId: null,
     recent: [], refQuery: '', reveal: null, ready: false, buildRevision: 0,
     invalidateBuild: () => set((s) => ({ buildRevision: s.buildRevision + 1 })),
 
@@ -158,17 +197,25 @@ export const useProject = create<ProjectStore>((set, get) => {
     },
 
     pickOpen: async () => {
-      if (!(await get().confirmDiscard())) return
-      const r = await window.api.project.pickOpen()
-      if (!r.ok) return fail(r.error)
-      if (r.data) await applyProject(r.data)
+      if (get().switchingProject) return
+      set({ switchingProject: true })
+      try {
+        if (!(await get().confirmDiscard())) return
+        const r = await window.api.project.pickOpen()
+        if (!r.ok) return fail(r.error)
+        if (r.data) await applyProject(r.data)
+      } finally { set({ switchingProject: false }) }
     },
 
     pickOpenFile: async () => {
-      if (!(await get().confirmDiscard())) return
-      const r = await window.api.project.pickFile()
-      if (!r.ok) return fail(r.error)
-      if (r.data) await applyProject(r.data.project, r.data.file)
+      if (get().switchingProject) return
+      set({ switchingProject: true })
+      try {
+        if (!(await get().confirmDiscard())) return
+        const r = await window.api.project.pickFile()
+        if (!r.ok) return fail(r.error)
+        if (r.data) await applyProject(r.data.project, r.data.file)
+      } finally { set({ switchingProject: false }) }
     },
 
     openRecent: async (path) => {
@@ -177,18 +224,18 @@ export const useProject = create<ProjectStore>((set, get) => {
       const r = await window.api.project.open(path)
       if (!r.ok) {
         fail(r.error)
-        await window.api.project.removeRecent(path)
+        if (r.notFound) await window.api.project.removeRecent(path)
         return get().refreshRecent()
       }
       await applyProject(r.data)
     },
 
     createProject: async (name, parent, fqbn) => {
-      if (!(await get().confirmDiscard())) return null
+      if (!(await get().confirmDiscard())) return { kind: 'cancelled' }
       const r = await window.api.project.create(name, parent, fqbn)
-      if (!r.ok) return r.error
+      if (!r.ok) return { kind: 'error', error: r.error }
       await applyProject(r.data)
-      return null
+      return { kind: 'created', revision: r.data.revision }
     },
 
     createStm32Project: async (name, parent, chip, template) => {
@@ -210,15 +257,18 @@ export const useProject = create<ProjectStore>((set, get) => {
     closeProject: async () => {
       useUi.setState({ notice: null })
       if (!(await get().confirmDiscard())) return
-      await window.api.project.close()
+      const r = await window.api.project.close()
+      if (!r.ok || r.data < get().projectRevision) return
       reset()
+      set({ projectRevision: r.data })
       void get().refreshRecent()
     },
 
     refreshTree: async () => {
       if (!get().root) return
-      const r = await window.api.project.tree()
-      if (r.ok) set({ tree: r.data })
+      const opened = session
+      const r = await window.api.project.tree(get().projectRevision)
+      if (r.ok && session === opened) set({ tree: r.data })
     },
 
     openFile: async (path, at) => {
@@ -243,7 +293,7 @@ export const useProject = create<ProjectStore>((set, get) => {
     closeTab: async (id) => {
       const tab = get().tabs.find((t) => t.id === id)
       if (!tab) return true
-      if (tab.kind === 'blocks' && blocksDraft && !(await blocksDraft.flush())) return false
+      if (tab.kind === 'blocks' && !(await closeBlocksDraft())) return false
       if (tab.kind === 'file' && tab.path) {
         const d = get().docs[tab.path]
         if (isDirty(d)) {
@@ -296,10 +346,12 @@ export const useProject = create<ProjectStore>((set, get) => {
       const d = get().docs[path]
       if (!d) return false
       const opened = session
-      const content = d.content
       return queueFileWrite(path, async () => {
         if (session !== opened) return false
-        const r = await window.api.fs.write(path, content)
+        const current = get().docs[path]
+        if (!current) return false
+        const content = current.content
+        const r = await window.api.fs.write(path, content, current.saved)
         if (session !== opened) return false
         if (!r.ok) { fail(r.error); return false }
         set((s) => (s.docs[path] ? { docs: { ...s.docs, [path]: { ...s.docs[path], saved: content, mtime: r.data.mtime } } } : {}))
@@ -307,9 +359,9 @@ export const useProject = create<ProjectStore>((set, get) => {
       })
     },
 
-    saveAll: async () => {
+    saveAll: async (skipBlocks = false) => {
       const root = get().root
-      if (blocksDraft && !(await blocksDraft.flush())) return false
+      if (!skipBlocks && blocksDraft && !(await blocksDraft.flush())) return false
       let allOk = true
       for (const [p, d] of Object.entries(get().docs)) {
         if (root !== get().root) return false
@@ -322,8 +374,9 @@ export const useProject = create<ProjectStore>((set, get) => {
 
     /** Перед закрытием проекта/приложения: предлагает сохранить. false — пользователь отменил. */
     confirmDiscard: async () => {
-      if (flushProjectDrafts && !(await flushProjectDrafts())) return false
-      if (blocksDraft && !(await blocksDraft.flush())) return false
+      for (const flush of projectDraftFlushers) if (!(await flush())) return false
+      const blocks = await closeBlocksDraft()
+      if (!blocks) return false
       const dirty = Object.entries(get().docs).filter(([, d]) => isDirty(d)).map(([p]) => baseName(p))
       if (!dirty.length) return true
       const a = await confirmDialog({
@@ -332,7 +385,7 @@ export const useProject = create<ProjectStore>((set, get) => {
         buttons: [{ id: 'save', label: 'Сохранить всё', kind: 'primary' }, { id: 'discard', label: 'Не сохранять', kind: 'danger' }, { id: 'cancel', label: 'Отмена' }]
       })
       if (a === null || a === 'cancel') return false
-      if (a === 'save') return get().saveAll()
+      if (a === 'save') return get().saveAll(blocks === 'discard')
       return true
     },
 
@@ -347,8 +400,15 @@ export const useProject = create<ProjectStore>((set, get) => {
     },
 
     renameEntry: async (path, newName) => {
+      const { mainFile, projectRevision } = get()
+      const source = normPath(path)
+      if (mainFile && (normPath(mainFile) === source || normPath(mainFile).startsWith(source + '/'))) {
+        if (blocksDraft && !await blocksDraft.flush()) return false
+        if (get().projectRevision !== projectRevision || get().mainFile !== mainFile) return false
+      }
       const r = await window.api.fs.rename(path, newName)
       if (!r.ok) { fail(r.error); return false }
+      if (get().projectRevision !== projectRevision) return false
       const to = r.data
       const from = normPath(path)
       const remap = (p: string): string => {
@@ -366,6 +426,9 @@ export const useProject = create<ProjectStore>((set, get) => {
     },
 
     deleteEntry: async (path) => {
+      const { mainFile, projectRevision } = get()
+      if (mainFile && normPath(mainFile) === normPath(path) && !await closeBlocksDraft()) return false
+      if (get().projectRevision !== projectRevision) return false
       const r = await window.api.fs.trash(path)
       if (!r.ok) { fail(r.error); return false }
       const from = normPath(path)
@@ -401,12 +464,19 @@ export const useProject = create<ProjectStore>((set, get) => {
 
 // Плата сверху сменилась — записываем default_fqbn в sketch.yaml открытого проекта
 useUi.subscribe((u) => {
-  const { root, kind } = useProject.getState()
+  const { root, kind, projectRevision } = useProject.getState()
   if (!root || kind !== 'arduino' || !u.fqbn || u.fqbn === projectFqbn) return
   projectFqbn = u.fqbn
+  const selection = ++boardSelection
   useProject.getState().invalidateBuild()
-  void window.api.project.setBoard(u.fqbn).then(async (r) => {
+  void window.api.project.setBoard(u.fqbn, projectRevision).then(async (r) => {
+    if (useProject.getState().projectRevision !== projectRevision || boardSelection !== selection || useUi.getState().fqbn !== u.fqbn) return
     if (!r.ok) { fail(r.error); return }
+    if (r.data.error) {
+      projectFqbn = r.data.fqbn ?? ''
+      useUi.getState().set({ fqbn: projectFqbn })
+      fail(r.data.error)
+    }
     void useProject.getState().refreshRecent()
     await useProject.getState().syncFromDisk()
   })

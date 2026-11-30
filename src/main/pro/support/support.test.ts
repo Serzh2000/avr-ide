@@ -1,13 +1,13 @@
 // Тесты пакета поддержки чипа: манифест согласован с базой чипов, проверка git-SHA-1, скачивание с подменой сети, копирование в проект.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises'
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { listChips } from '../../../shared/pro/chipdb'
 import { setProDataDir } from '../paths'
 import { defaultProject, presetByChip } from '../project/presets'
-import { STARTUP_PLACEHOLDER, scaffoldFiles } from '../project/scaffold'
+import { scaffoldFiles } from '../project/scaffold'
 import { SUPPORT_CORES, SUPPORT_DEVICES } from './manifest'
 import { chipRecordForProject, copyIntoProject, fetchToCache, gitBlobSha1, supportPlanFor, supportStatus } from './support'
 
@@ -16,9 +16,9 @@ test('git blob SHA-1: известные значения', () => {
   assert.equal(gitBlobSha1(Buffer.alloc(0)), 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391')
 })
 
-test('манифест: для каждого из 16 чипов базы есть заголовки, system, startup и ядро', () => {
+test('манифест: для каждого чипа базы есть заголовки, system, startup и ядро', () => {
   const all = listChips()
-  assert.equal(all.length, 16)
+  assert.ok(all.some((chip) => chip.id === 'stm32l432kc'))
   for (const c of all) {
     const plan = supportPlanFor(c, `startup/${c.files.startup}`)
     assert.ok(plan, c.id)
@@ -80,12 +80,16 @@ test('скачивание: проверка SHA-1, отказ при подме
     assert.equal(again.calls.length, 0, 'всё уже в кэше')
     const root = join(data, 'proj')
     await mkdir(join(root, 'startup'), { recursive: true })
-    await writeFile(join(root, proj.startupFile), '/* ' + STARTUP_PLACEHOLDER + ' */')
+    const startup = scaffoldFiles('T', presetByChip('STM32F103C8T6')!, 'empty')[proj.startupFile]
+    await writeFile(join(root, proj.startupFile), startup)
     const written = await copyIntoProject(root, jobs)
     assert.equal(written.length, jobs.length)
     assert.match(await readFile(join(root, proj.startupFile), 'utf8'), /^файл /, 'заготовка заменена')
     await writeFile(join(root, 'drivers/CMSIS/Include/cmsis_gcc.h'), 'моя правка')
+    const customStartup = startup + 'Reset_Handler:\n  b Reset_Handler\n'
+    await writeFile(join(root, proj.startupFile), customStartup)
     assert.deepEqual(await copyIntoProject(root, jobs), [], 'существующее не перезаписывается')
+    assert.equal(await readFile(join(root, proj.startupFile), 'utf8'), customStartup)
     assert.equal(await readFile(join(root, 'drivers/CMSIS/Include/cmsis_gcc.h'), 'utf8'), 'моя правка')
   } finally { await rm(data, { recursive: true, force: true }) }
 })
@@ -110,4 +114,24 @@ test('статус и установка: проект из мастера пр�
     assert.ok(plan.sources.every((s) => s.startsWith('https://github.com/STMicroelectronics/')))
     assert.match(plan.licenses[0], /Apache-2.0/)
   } finally { await rm(data, { recursive: true, force: true }) }
+})
+
+test('CMSIS NUCLEO-L432KC содержит заголовок, system и startup, junction за проектом отклоняется', async (t) => {
+  const data = await mkdtemp(join(tmpdir(), 'avride-l432-'))
+  t.after(() => rm(data, { recursive: true, force: true }))
+  setProDataDir(data)
+  const p = defaultProject('L432', presetByChip('STM32L432KCU6')!)
+  const chip = chipRecordForProject(p)!
+  assert.equal(chip.id, 'stm32l432kc')
+  const plan = supportPlanFor(chip, p.startupFile)!
+  assert.ok(plan.jobs.some((j) => j.dest.endsWith('/stm32l432xx.h')))
+  assert.ok(plan.jobs.some((j) => j.dest.endsWith('/system_stm32l4xx.c')))
+  assert.ok(plan.jobs.some((j) => j.kind === 'startup' && j.dest === p.startupFile))
+  const root = join(data, 'project'), outside = join(data, 'other')
+  await mkdir(root)
+  await mkdir(outside)
+  await symlink(outside, join(root, 'drivers'), process.platform === 'win32' ? 'junction' : 'dir')
+  const cache = join(data, 'cache.h'), bytes = Buffer.from('header')
+  await writeFile(cache, bytes)
+  await assert.rejects(copyIntoProject(root, [{ ...plan.jobs[0], cache, sha1: gitBlobSha1(bytes) }]), /за пределы/)
 })

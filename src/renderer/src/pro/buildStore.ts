@@ -74,6 +74,15 @@ export function sizeSummary(r: BuildReportDto): string {
 }
 
 /** Сборка: проверка → при нехватке чего-либо карточка с одним главным действием → запуск → итог. */
+export async function openConfigurations(): Promise<void> {
+  const revision = useProject.getState().projectRevision
+  await useProStore.getState().reloadProject()
+  if (revision !== useProject.getState().projectRevision) return
+  const { project, projectError } = useProStore.getState()
+  if (!project) { useUi.getState().notify(projectError ?? 'Не удалось открыть настройки сборки.', { kind: 'error' }); return }
+  useProBuild.getState().setDialog({ kind: 'configs' })
+}
+
 export async function runProBuild(): Promise<void> {
   const ui = useUi.getState()
   const st = useProStore.getState()
@@ -97,7 +106,7 @@ export async function runProBuild(): Promise<void> {
     return
   }
   b.append(`\n=== Сборка: ${st.project.name} [${st.config}] ===\n`)
-  const done = await useBuild.getState().run(window.api.pro.build(st.config), 'compile', 'Сборка…')
+  const done = await useBuild.getState().run(() => window.api.pro.build(st.config), 'compile', 'Сборка…')
   if (!done) return
   const ok = done.code === 0 && !done.cancelled
   useProBuild.setState({ last: { ok, cancelled: done.cancelled, config: st.config, at: Date.now() } })

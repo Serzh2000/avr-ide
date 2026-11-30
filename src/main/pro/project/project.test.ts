@@ -4,23 +4,30 @@ import { migrateProject } from './migrate'
 import { PRO_PRESETS, defaultProject, presetByChip } from './presets'
 import { PRO_TEMPLATES, scaffoldFiles, templateSupported } from './scaffold'
 import { parseProjectText, serializeProject } from './serialize'
+import { flagsFor } from '../build/flags'
 import { SCHEMA_VERSION } from './types'
 import { formatIssues, isProjectPath, validateProject } from './validate'
 
 const blue = presetByChip('STM32F103C8T6')!
 const good = (): Record<string, unknown> => JSON.parse(serializeProject(defaultProject('Blink', blue)))
 
-test('валидатор: дополнительные ключи GCC проверяются по белому списку', () => {
+test('неподдерживаемый ключ GCC блокирует сборку только выбранной конфигурации', () => {
   const p = defaultProject('Blink', blue)
   p.configurations.Debug.extraFlags = ['-O2', '-g3', '-Wextra', '-Werror=return-type', '-DLED=1', '-ULED',
-    '-std=gnu11', '-fno-rtti', '-mthumb', '-mcpu=cortex-m3', '-Wl,--gc-sections']
-  assert.ok(validateProject(p).ok)
-  p.configurations.Debug.extraFlags = ['-B', '-wrapper', '-fplugin', '-specs', '--specs', '@flags.txt',
-    '--sysroot', '-Xlinker', '-Wl,--unknown', '-fuse-ld=custom', '-Wa,unknown', '-Wp,unknown']
-  const result = validateProject(p)
-  assert.equal(result.ok, false)
-  assert.deepEqual(result.ok ? [] : result.errors.map((e) => e.path),
-    p.configurations.Debug.extraFlags.map((_, i) => `configurations.Debug.extraFlags[${i}]`))
+    '-std=gnu11', '-fno-rtti', '-mthumb', '-mcpu=cortex-m3', '-Wl,--gc-sections', '-Wl,--print-memory-usage',
+    '-fstack-usage', '-static', '-ffreestanding']
+  for (const flag of ['-B', '-wrapper', '-fplugin', '-specs', '--specs', '@flags.txt',
+    '--sysroot', '-Xlinker', '-Wl,--unknown', '-fuse-ld=custom', '-Wa,unknown', '-Wp,unknown']) {
+    p.configurations.Release.extraFlags = [flag]
+    const result = validateProject(p)
+    assert.ok(result.ok)
+    const debug = flagsFor(result.project, 'Debug')
+    assert.ok(debug.common.includes('-fstack-usage'))
+    assert.ok(!debug.common.includes('-static'))
+    assert.ok(debug.link.includes('-static'))
+    assert.ok(debug.link.includes('-Wl,--print-memory-usage'))
+    assert.throws(() => flagsFor(result.project, 'Release'), /Ключ GCC.*Release/)
+  }
 })
 
 test('валидатор: проект Blue Pill из мастера корректен', () => {

@@ -37,6 +37,7 @@ export type TargetPlatform = 'esp32' | 'esp8266' | 'avr' | 'stm32' | 'rp2040' | 
 export interface UiBuilderHost {
   /** Текущий текст главного файла скетча (.ino) — по нему конструктор находит переменные и пины. */
   sketchCode: string
+  sketchRevision?: number
   /** Путь к .ino или null, если скетч ещё не сохранён. */
   sketchPath: string | null
   /** Папка скетча или null. */
@@ -46,7 +47,7 @@ export interface UiBuilderHost {
   /** Записать файл в папку скетча (имя без пути, например «ui_generated.h»). Возвращает полный путь или null при отказе/ошибке. */
   writeFile: (name: string, content: string) => Promise<string | null>
   /** Заменить текст главного файла скетча в редакторе (например, добавить #include и вызовы). */
-  replaceSketchCode: (code: string) => void
+  replaceSketchCode: (code: string, expected?: { revision: number; code: string }) => boolean | void
   /** Открыть редактор кода на строке главного файла скетча. */
   goToLine: (line: number) => void
 }

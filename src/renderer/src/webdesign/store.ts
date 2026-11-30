@@ -1,3 +1,5 @@
+import { useUi } from '../shell/ui'
+import { pageBlockLimitError } from './core/serialize'
 import { create } from 'zustand'
 import {
   TEMPLATES, addBlock, allIds, canContain, cloneBlock, createBlockTree, createDefaultProject, findBlock, findParent,
@@ -153,6 +155,8 @@ export const useWebDesigner = create<State>((set, get) => {
   const apply = (fn: (p: WdProject) => void, keepSelection = true): void => {
     const p = JSON.parse(JSON.stringify(get().project)) as WdProject
     fn(p)
+    const error = pageBlockLimitError(p.blocks)
+    if (error) { useUi.getState().notify(error, { kind: 'error' }); return }
     persist(p)
     const sel = get().selected
     { const ns = keepSelection && sel && findBlock(p, sel) ? sel : null; set(ns ? { project: p, selected: ns } : { project: p, selected: null, inspectorOpen: false }) }
@@ -289,7 +293,7 @@ export const useWebDesigner = create<State>((set, get) => {
         addBlock(p, b, parentId, index)
         newId = b.id
       })
-      if (newId) set({ selected: newId, inspectorOpen: true, leftDrawer: false })
+      if (newId && findBlock(get().project, newId)) set({ selected: newId, inspectorOpen: true, leftDrawer: false })
     },
     removeBlock: (id) => apply((p) => { removeBlock(p, id) }),
     duplicateBlock: (id) => {
@@ -303,7 +307,7 @@ export const useWebDesigner = create<State>((set, get) => {
         const list = par ? par.children : p.blocks
         list.splice(list.findIndex((x) => x.id === id) + 1, 0, copy)
       })
-      if (newId) set({ selected: newId, inspectorOpen: true, leftDrawer: false })
+      if (newId && findBlock(get().project, newId)) set({ selected: newId, inspectorOpen: true, leftDrawer: false })
     },
     shift: (id, delta) => apply((p) => shiftBlock(p, id, delta)),
     moveInto: (id, parentId) => apply((p) => { moveBlock(p, id, parentId) }),

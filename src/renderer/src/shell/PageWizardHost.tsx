@@ -7,9 +7,10 @@ import { buildFromWizard } from '../webdesign/core/wizard'
 import type { WizTarget, WizardSpec } from '../webdesign/core/wizard'
 import { webPlatformFor } from '../webdesign/core/targets'
 import { parseProject as parseWeb, serializeProject as serializeWeb } from '../webdesign/core/serialize'
-import { wizardRevision } from '../webdesign/core/wizardRevision'
+import { pageHasManualChanges, wizardRevision } from '../webdesign/core/wizardRevision'
 import { useWebDesigner } from '../webdesign/store'
-import { buildUiFromWizard, parseProject as parseUi, serializeProject as serializeUi } from '../uibuilder/core/index'
+import { buildUiFromWizard, createDefaultProject, parseProject as parseUi, serializeProject as serializeUi } from '../uibuilder/core/index'
+import { createDefaultProject as createWebProject } from '../webdesign/core/factory'
 import { useUiBuilder } from '../uibuilder/store'
 import { EspuiWizardPreview } from '../uibuilder/ui/WizardPreview'
 import { parseSketch } from '../uibuilder/sketch/parse'
@@ -35,16 +36,18 @@ const uiRevision = (project: ReturnType<typeof buildUiFromWizard>): string => {
 
 export default function PageWizardHost(): ReactNode {
   const open = usePageWizard((s) => s.open)
-  if (!open) return null
-  return <Inner prefer={open.prefer} />
+  const loading = usePageLink((s) => s.loading)
+  const revision = useProject((s) => s.projectRevision)
+  if (!open || loading || open.revision !== revision) return null
+  return <Inner key={revision} prefer={open.prefer} revision={revision} />
 }
 
-function Inner({ prefer }: { prefer: PageKind | null }): ReactNode {
+function Inner({ prefer, revision }: { prefer: PageKind | null; revision: number }): ReactNode {
   const close = usePageWizard((s) => s.close)
   const fqbn = useUi((s) => s.fqbn)
   const root = useProject((s) => s.root)
   const code = useProject((s) => (s.mainFile ? s.docs[s.mainFile]?.content ?? '' : ''))
-  const sketch = useMemo(() => (root ? parseSketch(code) : null), [root, code])
+  const sketch = useMemo(() => (root ? parseSketch(code, webPlatformFor(fqbn)) : null), [root, code, fqbn])
   const link = usePageLink()
   const uiProject = useUiBuilder((s) => s.project)
   const webProject = useWebDesigner((s) => s.project)
@@ -53,7 +56,7 @@ function Inner({ prefer }: { prefer: PageKind | null }): ReactNode {
   const espuiOk = webPlatform === 'esp32' || webPlatform === 'esp8266'
   const espuiPlatform = espuiOk ? webPlatform : uiProject.platform
   // Ответы прошлого раза — у той страницы, с которой начинаем
-  const startKind = prefer ?? existingPage()
+  const startKind = webPlatform === 'pico-w' ? 'web' : prefer ?? existingPage()
   const initial = useMemo<WizardSpec | null>(() => {
     const w = startKind === 'web' ? webProject.wizard : startKind === 'ui' ? uiProject.wizard : null
     return w ? { ...w, target: startKind ? targetOf(startKind) : w.target } : null
@@ -63,19 +66,15 @@ function Inner({ prefer }: { prefer: PageKind | null }): ReactNode {
   const defaultTarget: WizTarget = startKind ? targetOf(startKind) : espuiOk ? 'espui' : 'web'
 
   const platformFor = (t: WizTarget): 'esp32' | 'esp8266' | 'pico-w' => (t === 'espui' ? espuiPlatform : webPlatform ?? webProject.platform)
-  const uiManual = useMemo(() => uiProject.wizard
-    ? uiProject.wizardRevision !== uiRevision(uiProject)
-    : uiProject.tabs.some((tab) => tab.elements.length > 0), [uiProject])
-  const webManual = useMemo(() => webProject.wizard
-    ? webProject.wizardRevision !== webRevision(webProject)
-    : link.web.items > 0, [webProject, link.web.items])
+  const uiManual = useMemo(() => pageHasManualChanges(uiProject, () => createDefaultProject(uiProject.platform), uiRevision), [uiProject])
+  const webManual = useMemo(() => pageHasManualChanges(webProject, () => createWebProject(webProject.platform), webRevision), [webProject])
   const manual = (t: WizTarget): boolean => t === 'espui' ? uiManual : webManual
 
   const finish = async (spec: WizardSpec): Promise<void> => {
     const t = spec.target ?? defaultTarget
     const k = kindOf(t)
     const opened = usePageWizard.getState().open
-    if (manual(t)) {
+    if (manual(t) || (k !== startKind && (link[k].json !== null || link[k].items > 0))) {
       const answer = await confirmDialog({
         title: 'Заменить страницу?',
         message: 'Мастер соберёт страницу заново. Добавленные вручную вкладки, блоки и другие правки этой страницы пропадут.',
@@ -86,7 +85,7 @@ function Inner({ prefer }: { prefer: PageKind | null }): ReactNode {
       })
       if (answer !== 'replace') return
     }
-    if (opened !== usePageWizard.getState().open || root !== useProject.getState().root) return
+    if (opened !== usePageWizard.getState().open || revision !== useProject.getState().projectRevision || root !== useProject.getState().root) return
     if (t === 'espui') {
       if (uiProject !== useUiBuilder.getState().project) return
       const p = buildUiFromWizard(spec, espuiPlatform)
@@ -119,6 +118,7 @@ function Inner({ prefer }: { prefer: PageKind | null }): ReactNode {
   return (
     <PageWizard
       initial={initial}
+      initialFor={{ espui: uiProject.wizard, web: webProject.wizard }}
       defaultTarget={defaultTarget}
       targets={{ espui: espuiOk || !webPlatform, web: true }}
       platformFor={platformFor}
@@ -126,6 +126,7 @@ function Inner({ prefer }: { prefer: PageKind | null }): ReactNode {
       connectedFor={(t) => link[kindOf(t)].connected}
       noBoardFor={(t) => !root ? false : t === 'espui' ? !espuiOk : !webPlatform}
       sketch={sketch}
+      fqbn={fqbn}
       onClose={close}
       onFinish={finish}
       renderPreview={(sp) => (sp.target ?? defaultTarget) === 'espui' ? <EspuiWizardPreview project={buildUiFromWizard(sp, espuiPlatform)} /> : null}

@@ -7,7 +7,7 @@ import { Button, EmptyState } from '../shell/kit'
 import { isDirty, useProject } from '../shell/project'
 import { useUi } from '../shell/ui'
 import { PROGRAMMER_LABEL, useProStore } from './proStore'
-import { runExportBuild, runProBuild, runProClean, useProBuild } from './buildStore'
+import { openConfigurations, runExportBuild, runProBuild, runProClean } from './buildStore'
 import { openPins } from './pins/pinsStore'
 import './build.css'
 import './pro.css'
@@ -142,7 +142,7 @@ export default function ProProjectPanel(): ReactNode {
         </Group>
         <Group title="Конфигурации" testid="pro-configs">
           <Configs project={project} />
-          <Button size="sm" className="pb-cfg-edit" data-testid="pro-cfg-edit" onClick={() => useProBuild.getState().setDialog({ kind: 'configs' })}><Icon name="sliders" size={13} /> Изменить…</Button>
+          <Button size="sm" className="pb-cfg-edit" data-testid="pro-cfg-edit" onClick={() => void openConfigurations()}><Icon name="sliders" size={13} /> Изменить…</Button>
         </Group>
         <Group title="Сборка" testid="pro-build-group">
           <div className="pb-actions">

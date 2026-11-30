@@ -11,7 +11,7 @@ export default {
     'SerialSketch/SerialSketch.ino': sketch,
     'SerialSketch/sketch.yaml': 'default_fqbn: esp32:esp32:esp32\ndefault_port: COM9999\n',
     'PicoSketch/PicoSketch.ino': sketch,
-    'PicoSketch/sketch.yaml': 'default_fqbn: rp2040:rp2040:rpipico2w\n'
+    'PicoSketch/sketch.yaml': 'profiles:\n  pico:\n    fqbn: rp2040:rp2040:rpipico2w\ndefault_profile: pico\n'
   },
   projects: ['SerialSketch', 'PicoSketch'],
   async run({ page, sketchbook }) {
@@ -42,6 +42,7 @@ export default {
     await page.click('[data-testid=hdr-close-project]')
     await openRecent({ page }, 'PicoSketch')
     assertIncludes(await page.text('[data-testid=hdr-port]'), 'Нет порта', 'старый порт сброшен')
+    assertEq(await page.eval('window.__avrStores.useUi.getState().fqbn'), 'rp2040:rp2040:rpipico2w', 'плата взята из активного профиля')
     await page.eval(`(() => {
       const { useBuild } = window.__avrStores
       useBuild.setState({ cores: [{ id: 'rp2040:rp2040', installed: '6.4.0' }],

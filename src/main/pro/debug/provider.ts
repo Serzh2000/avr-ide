@@ -4,6 +4,7 @@ import type { DebugProvider, DebugSession, Probe, ProjectContext, RunOptions } f
 import { ERR, FlashFailure } from '../openocd/logParse'
 import type { OpenOcdProgrammer } from '../openocd/programmer'
 import { spawnTool } from '../openocd/runner'
+import { miQuote } from './mi'
 import { GdbDebugSession, GdbError, MiClient } from './session'
 
 export interface LaunchOptions extends RunOptions {
@@ -46,7 +47,7 @@ export class GdbDebugProvider implements DebugProvider {
       await mi.send('-gdb-set confirm off')
       await mi.send('-gdb-set breakpoint pending on')
       // Символы из ELF: ничего не пишется в устройство
-      await mi.send(`-file-symbol-file "${opts.elf.replace(/\\/g, '/')}"`)
+      await mi.send(`-file-exec-and-symbols ${miQuote(opts.elf.replace(/\\/g, '/'))}`)
       await mi.send(`-target-select extended-remote localhost:${server.port}`)
       // Сброс и остановка ядра (память Flash не меняется)
       await mi.send('-interpreter-exec console "monitor reset halt"')

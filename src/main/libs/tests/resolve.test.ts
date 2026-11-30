@@ -1,10 +1,12 @@
+import { planProjectDependencies } from '../project-dependencies'
+import { matchesLibraryCopy } from '../shadowing'
 // Запуск: node --import ./src/main/libs/tests/register.mjs --test src/main/libs/tests/
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { guessArch, parseProperties, resetLibCaches, resolveLibraries, type Roots } from '../resolve'
+import { guessArch, libraryAvailability, parseProperties, resetLibCaches, resolveLibraries, type Roots } from '../resolve'
 
 function put(file: string, text: string): void {
   mkdirSync(join(file, '..'), { recursive: true })
@@ -144,4 +146,59 @@ test('безопасность и устойчивость: мусорный в�
   assert.equal(r.length, 1)
   assert.ok(Date.now() - t0 < 3000)
   assert.deepEqual(await resolveLibraries('#include <ESPUI.h>', { roots: { userLibraryDirs: [join(tmp, 'nope')], dataDirs: [] } }), [])
+})
+
+test('версия произвольной библиотеки из манифеста даёт тот же каталог для сборки', () => {
+  const old = join(user, 'ArduinoJson_old')
+  const current = join(user, 'ArduinoJson_current')
+  const otherArch = join(user, 'ArduinoJson_esp32')
+  for (const [dir, version, arch] of [[old, '6.21.5', '*'], [current, '7.4.0', 'avr'], [otherArch, '6.21.5', 'esp32']]) {
+    put(join(dir, 'library.properties'), `name=ArduinoJson\nversion=${version}\narchitectures=${arch}\n`)
+    put(join(dir, 'src', 'ArduinoJson.h'), '// ArduinoJson')
+  }
+  const fqbn = 'arduino:avr:uno'
+  const available = libraryAvailability(roots, fqbn, ['ArduinoJson.h'], [{ name: 'ArduinoJson', version: '6.21.5' }])
+  assert.ok(available.availableHeaders.has('ArduinoJson.h'))
+  assert.equal(available.installed.get('arduinojson'), '6.21.5')
+  assert.deepEqual(available.declaredLibraries.map((entry) => entry.dir), [old])
+  assert.equal(libraryAvailability(roots, fqbn, [], [{ name: 'ArduinoJson' }]).declaredLibraries[0]?.dir, current)
+  assert.deepEqual(libraryAvailability(roots, fqbn, [], [{ name: 'ArduinoJson', version: '1.0' }]).declaredLibraries, [])
+})
+
+test('операция по имени относится к выбранной копии в активном скетчбуке', async () => {
+  const dir = join(tmp, 'choice')
+  const active = join(dir, 'active')
+  const other = join(dir, 'other', 'Foo')
+  put(join(active, 'Foo', 'library.properties'), 'name=Foo\nversion=2.0.0\n')
+  put(join(other, 'library.properties'), 'name=Foo\nversion=1.0.0\n')
+  assert.equal(await matchesLibraryCopy(active, 'Foo', other), false)
+  assert.equal(await matchesLibraryCopy(active, 'Foo', join(active, 'Foo')), true)
+  put(join(active, 'other_foo', 'library.properties'), 'name=Foo\nversion=1.0.0\n')
+  assert.equal(await matchesLibraryCopy(active, 'Foo', join(active, 'Foo')), false)
+})
+
+test('план находит транзитивную зависимость установленной библиотеки', async () => {
+  const folder = join(tmp, 'transitive')
+  const sketch = join(folder, 'sketch')
+  const book = join(folder, 'book')
+  const pack = join(folder, 'pack')
+  put(join(sketch, 'sketch.ino'), '#include <ESPUI.h>\n')
+  const libs = [['ESPUI', 'ESPUI.h', ['ESP Async WebServer']], ['ESP Async WebServer', 'ESPAsyncWebServer.h', ['ArduinoJson']], ['ArduinoJson', 'ArduinoJson.h', []]] as const
+  for (const [name, header] of libs.slice(0, 2)) {
+    put(join(book, 'libraries', name, 'library.properties'), 'name=' + name + '\nversion=1.0.0\n')
+    put(join(book, 'libraries', name, 'src', header), '')
+  }
+  put(join(pack, 'manifest.json'), JSON.stringify({ libraries: libs.map(([name, header, depends], i) => ({
+    name, version: '1.0.0', architectures: ['*'], providesIncludes: [header], depends,
+    file: 'lib' + i + '.zip', sha256: 'a'.repeat(64)
+  })) }))
+  const old = process.env['AVRIDE_LIBS_DIR']
+  process.env['AVRIDE_LIBS_DIR'] = pack
+  try {
+    const plan = await planProjectDependencies(sketch, 'esp32:esp32:esp32', book, join(folder, 'data'))
+    assert.deepEqual(plan.install, [{ name: 'ArduinoJson', version: '1.0.0' }])
+  } finally {
+    if (old === undefined) delete process.env['AVRIDE_LIBS_DIR']
+    else process.env['AVRIDE_LIBS_DIR'] = old
+  }
 })

@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { baseFqbn, buildFqbn, fqbnOptions, isFqbn, parseFqbn, platformOfFqbn, portPolicy, withOption } from './fqbn'
-import { isFqbn as validateIsFqbn } from './validate'
+import { isPort, isFqbn as validateIsFqbn } from './validate'
+import { isArduinoSnapshotEntry, mainSketchName } from './sketch'
 import { parseBoardDetails } from './details'
 
 const BLUEPILL = 'STMicroelectronics:stm32:GenF1:pnum=BLUEPILL_F103C8,upload_method=swdMethod,usb=CDCgen'
@@ -111,4 +112,29 @@ test('parseBoardDetails: config_options из arduino-cli', () => {
   assert.deepEqual(d.options[0].values.map((v) => v.value), ['BLUEPILL_F103C8'])
   assert.equal(d.options[1].values[1].selected, true)
   assert.deepEqual(parseBoardDetails({}, 'arduino:avr:uno').options, [])
+})
+
+test('профиль STM32 определяет способ загрузки по свойствам закреплённой платформы', async () => {
+  const { stm32ProfilePortPolicy } = await import('./fqbn')
+  assert.equal(stm32ProfilePortPolicy('upload.tool.default=stm32CubeProg\nupload.protocol=1'), 'required')
+  assert.equal(stm32ProfilePortPolicy('upload.tool.default=stm32CubeProg\nupload.protocol=2'), 'none')
+  assert.equal(stm32ProfilePortPolicy('upload.tool=massStorageCopy'), 'none')
+  assert.equal(stm32ProfilePortPolicy('upload.tool=stm32CubeProg'), null)
+})
+
+test('снимок скетча сохраняет partitions.csv и все входы src', () => {
+  for (const file of ['partitions.csv', 'src/cache/sensor.h', 'src/cache/sensor.inc', 'src/data.bin']) {
+    assert.ok(isArduinoSnapshotEntry(file, false), file)
+  }
+  assert.ok(isArduinoSnapshotEntry('src/cache', true))
+  assert.equal(isArduinoSnapshotEntry('build', true), false)
+  assert.equal(mainSketchName(process.platform === 'win32' ? 'C:/work/Robot' : '/work/Robot', ['Helpers.ino', 'Robot.ino']), 'Robot.ino')
+})
+
+test('порт допускает стандартные ссылки Linux и отклоняет выход из /dev/serial', () => {
+  assert.ok(isPort('/dev/serial/by-id/usb-UART-if00-port0'))
+  assert.ok(isPort('/dev/serial/by-path/pci-0000:00:14.0-usb-0:1:1.0-port0'))
+  for (const path of ['/dev/serial/by-path/..', '/dev/serial/by-id/../ttyUSB0', '/dev/serial/other/ttyACM0']) {
+    assert.equal(isPort(path), false, path)
+  }
 })

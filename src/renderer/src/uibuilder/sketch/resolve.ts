@@ -3,6 +3,12 @@
 import type { Issue, UiProject } from '../core/types'
 import { resolvePin } from './parse'
 import type { SketchInfo, SketchVar } from './parse'
+import { isPageInclude } from './integrate'
+
+export function pageVariableLimit(sketch: SketchInfo, header: string): { offset: number; line: number } | undefined {
+  const kind = header === 'ui_generated.h' ? 'ui' : 'web'
+  return sketch.includes.find((entry) => isPageInclude(entry.header, kind)) ?? sketch.setup ?? undefined
+}
 
 export interface ResolveResult {
   /** Модель с применёнными данными скетча (для превью, проверки и генерации). */
@@ -25,7 +31,7 @@ export function resolveProject(p: UiProject, sketch: SketchInfo | null): Resolve
     if (!v.external) continue
     const s = sv(v.name)
     if (!s) continue
-    if (s.type) {
+    if (s.type && !s.conditional) {
       v.type = s.type
       v.init = s.initValue
     }
@@ -43,8 +49,9 @@ export function resolveProject(p: UiProject, sketch: SketchInfo | null): Resolve
     if (!v.external) continue
     const s = sv(v.name)
     const users = usedBy(v.name)
-    if (!s) {
-      const msg = `Переменная «${v.name}» не найдена в скетче — её удалили или переименовали. Выберите другую переменную или верните её в скетч.`
+    if (!s || s.conditional) {
+      const msg = s?.conditional ? `Переменная «${v.name}» объявлена внутри #if. Объявите её там, где она видна странице для выбранной платы.` :
+        `Переменная «${v.name}» не найдена в скетче — её удалили или переименовали. Выберите другую переменную или верните её в скетч.`
       if (users.length) for (const id of users) add('error', 'sketch-var-missing', msg, { elementId: id, variable: v.name })
       else add('error', 'sketch-var-missing', msg, { variable: v.name })
       continue
@@ -54,7 +61,9 @@ export function resolveProject(p: UiProject, sketch: SketchInfo | null): Resolve
         add('error', 'sketch-var-type', `Переменная «${v.name}» (${s.ctype}): ${s.note ?? 'тип не поддерживается'}.`, { elementId: id, variable: v.name })
       continue
     }
-    const late = sketch.setup && s.offset > sketch.setup.offset
+    const include = sketch.includes.find((entry) => isPageInclude(entry.header, 'ui'))
+    const limit = pageVariableLimit(sketch, 'ui_generated.h')
+    const late = limit && s.endOffset > limit.offset
     for (const t of project.tabs)
       for (const e of t.elements) {
         const b = e.binding
@@ -65,7 +74,9 @@ export function resolveProject(p: UiProject, sketch: SketchInfo | null): Resolve
             variable: v.name
           })
         if (late)
-          add('warning', 'sketch-var-late', `Переменная «${v.name}» объявлена в строке ${s.line}, ниже setup(): подключение ui_generated.h не увидит её. Перенесите объявление выше setup().`, {
+          add(include ? 'error' : 'warning', include ? 'sketch-var-after-include' : 'sketch-var-late', include
+            ? `Переменная «${v.name}» в строке ${s.line} объявлена после подключения ui_generated.h в строке ${include.line}. Перенесите подключение ниже объявления, перед setup().`
+            : `Переменная «${v.name}» объявлена в строке ${s.line}, ниже setup(). Перенесите объявление выше setup().`, {
             elementId: e.id,
             variable: v.name
           })
@@ -87,7 +98,7 @@ export function resolveProject(p: UiProject, sketch: SketchInfo | null): Resolve
     const s = sketch.names.get(t.id)
     if (s) add('error', 'id-clash-sketch', `Идентификатор вкладки «${t.id}» уже занят в скетче (строка ${s.line}). Переименуйте вкладку (раздел «Дополнительно»).`, { tabId: t.id })
     for (const e of t.elements) {
-      for (const nm of [e.id, `cb_${e.id}`, `ui_prev_${e.id}`]) {
+      for (const nm of [e.id, `ui_pin_${e.id}`, `cb_${e.id}`, `ui_prev_${e.id}`]) {
         const c = sketch.names.get(nm)
         if (c) {
           add('error', 'id-clash-sketch', `Идентификатор элемента «${e.id}» совпадает с именем в вашем скетче (строка ${c.line}). Переименуйте элемент в блоке «Дополнительно».`, { elementId: e.id })
@@ -105,6 +116,8 @@ export function resolveProject(p: UiProject, sketch: SketchInfo | null): Resolve
         const sp = sketch.pins.find((x) => x.name === b.pinName)
         if (!sp) {
           add('error', 'sketch-pin-missing', `Пин «${b.pinName}» не найден в скетче (#define или const int) — его удалили или переименовали. Выберите пин заново.`, { elementId: e.id })
+        } else if (sp.endOffset > (pageVariableLimit(sketch, 'ui_generated.h')?.offset ?? Infinity)) {
+          add('error', 'sketch-pin-after-include', 'Перенесите объявление пина «' + sp.name + '» выше подключения страницы.', { elementId: e.id })
         } else {
           const n = resolvePin(sp, project.platform)
           if (n === null) add('error', 'sketch-pin-unresolved', `Не удалось определить номер пина «${b.pinName}» (${sp.expr}) для этой платы. Выберите номер пина вручную.`, { elementId: e.id })

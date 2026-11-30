@@ -77,7 +77,7 @@ export const SITE_TEXT = {
 } as const
 
 export function isValidOtaPath(p: string): boolean {
-  return /^\/[A-Za-z0-9_./-]{1,40}$/.test(p) && !p.includes('..')
+  return /^\/(?!\/)[A-Za-z0-9_./-]{1,40}$/.test(p) && !p.includes('..')
 }
 
 interface Ctx {

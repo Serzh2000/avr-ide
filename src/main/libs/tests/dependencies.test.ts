@@ -3,14 +3,34 @@ import assert from 'node:assert/strict'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { defaultProfile, declaredDependencies, directHeaders, resolveDependencyPlan } from '../dependencies'
+import { defaultProfile, declaredDependencies, directHeaders, matchesDependencyVersion, resolveDependencyPlan, resolveTransitivePlan } from '../dependencies'
 import { planProjectDependencies } from '../project-dependencies'
+
+test('совместимость SemVer сравнивает номер выпуска перед суффиксом', () => {
+  assert.equal(matchesDependencyVersion('1.9.0', '>=2.0.0-beta.1'), false)
+  assert.equal(matchesDependencyVersion('2.0.0-beta.2', '>2.0.0-beta.1 && <2.0.0'), true)
+  assert.equal(matchesDependencyVersion('2.0.0+ci', '=2.0.0'), true)
+  assert.equal(matchesDependencyVersion('2.0.0-beta.10', '>2.0.0-beta.2'), true)
+})
+
+test('прямой include подчиняется ограничениям установленной библиотеки', () => {
+  const modern = { name: 'ArduinoJson', version: '7.4.3', architectures: ['*'] }
+  const compatible = { ...modern, version: '6.21.5' }
+  for (const candidates of [[modern, compatible], [modern]]) {
+    const plan = { install: [{ name: modern.name, version: modern.version }], choose: [], unknown: [], conflicts: [], needsIndex: false }
+    resolveTransitivePlan(plan, new Map([['azdeck', '0.2.1']]),
+      new Map([['azdeck', ['ArduinoJson (>=6.21.0 && <7.0.0)']]]), ['AzDeck'], [], candidates, [modern], 'esp32', true)
+    assert.deepEqual(plan.install.map((item) => item.version), candidates.length > 1 ? ['6.21.5'] : [])
+    assert.equal(plan.conflicts.length, candidates.length > 1 ? 0 : 1)
+  }
+})
 
 const index = [
   { name: 'Sensor Lib', version: '1.0.0', architectures: ['avr'], providesIncludes: ['Sensor.h'] },
   { name: 'Sensor Lib', version: '2.0.0', architectures: ['esp32'], providesIncludes: ['Sensor.h'] },
   { name: 'Sensor Lib', version: '1.1.0-beta', architectures: ['avr'], providesIncludes: ['Sensor.h'] },
   { name: 'Alternative', version: '1.0.0', architectures: ['*'], providesIncludes: ['Sensor.h'] },
+  { name: 'WiFi', version: '1.2.7', architectures: ['avr'] },
   { name: 'ArduinoJson', version: '7.0.0', architectures: ['*'] },
   { name: 'ESP Async WebServer', version: '3.12.1', architectures: ['*'] },
   { name: 'RPAsyncTCP', version: '1.3.2', architectures: ['rp2040'] }
@@ -44,7 +64,7 @@ const char *s = R"HTML(//
 
 test('выбирает только однозначную совместимую версию и не угадывает по похожему имени', () => {
   const result = plan(['Sensor.h', 'ArduinoJson.h', 'NotFound.h', 'WiFi.h'])
-  assert.deepEqual(result.install, [{ name: 'ArduinoJson', version: '7.0.0' }])
+  assert.deepEqual(result.install, [{ name: 'ArduinoJson', version: '7.0.0' }, { name: 'WiFi', version: '1.2.7' }])
   assert.deepEqual(result.unknown, ['NotFound.h'])
   assert.deepEqual(result.choose[0].libraries, [{ name: 'Alternative', version: '1.0.0' }, { name: 'Sensor Lib', version: '1.0.0' }])
   assert.equal(plan(['Sensor.h'], { index: null }).needsIndex, true)
@@ -186,5 +206,63 @@ test('Servo.h: на Uno берётся Servo, а не ServoESP32; на ESP32 —
     assert.deepEqual(await findArchShadowed([user], 'esp8266'), [])
   } finally {
     await rm(work, { recursive: true, force: true })
+  }
+})
+
+test('зависимость берётся из library.properties установленной копии и учитывает версию', async (t) => {
+  const work = await mkdtemp(join(tmpdir(), 'avride-library-dep-'))
+  t.after(() => rm(work, { recursive: true, force: true }))
+  const root = join(work, 'Sketch')
+  const data = join(work, 'data')
+  const user = join(work, 'user')
+  const lib = join(user, 'libraries', 'OwnSensors')
+  await mkdir(join(lib, 'src'), { recursive: true })
+  await mkdir(root)
+  await mkdir(data)
+  await writeFile(join(root, 'Sketch.ino'), '#include <UniqueSensor.h>\n')
+  await writeFile(join(lib, 'src', 'UniqueSensor.h'), '')
+  await writeFile(join(lib, 'library.properties'), 'name=OwnSensors\nversion=1.0.0\ndepends=UniqueHelper (>=1.2.0 && <2.0.0)\n')
+  await writeFile(join(data, 'library_index.json'), JSON.stringify({ libraries: ['1.0.0', '1.9.0', '2.0.0'].map((version) => ({ name: 'UniqueHelper', version, architectures: ['*'] })) }))
+  const plan = await planProjectDependencies(root, 'arduino:avr:uno', user, data)
+  assert.deepEqual(plan.install, [{ name: 'UniqueHelper', version: '1.9.0' }])
+})
+
+test('ESPUI не подменяет закреплённую версию ArduinoJson до получения индекса', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'avride-pinned-transitive-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await writeFile(join(root, 'App.ino'), '#include <ESPUI.h>\n')
+  await writeFile(join(root, 'avr-ide-libraries.json'), '{"libraries":["ArduinoJson@6.21.5"]}')
+  const plan = await planProjectDependencies(root, 'esp32:esp32:esp32', join(root, 'user'), join(root, 'data'))
+  assert.equal(plan.needsIndex, true)
+  assert.equal(plan.install.some((item) => item.name === 'ArduinoJson'), false)
+})
+
+test('восстановление пробует прежнюю версию родителя, сохраняя закрепление', () => {
+  const declared = [{ name: 'Sensor' }]
+  const candidate = (name: string, version: string, depends: string[] = []) => ({ name, version, architectures: ['*'], depends })
+  const catalog = [candidate('Sensor', '2.0.0', ['Common (>=2.0.0)']), candidate('Sensor', '1.0.0', ['Common (>=1.0.0)'])]
+  const have = new Map([['common', '1.0.0']])
+  for (const request of [declared, [{ name: 'Sensor', version: '2.0.0' }]]) {
+    const plan = resolveDependencyPlan({ headers: [], availableHeaders: new Set(), installed: have, declared: request, arch: 'esp32', index: catalog })
+    resolveTransitivePlan(plan, have, new Map(), [], request, catalog, [], 'esp32', true)
+    if ('version' in request[0]) assert.ok(plan.conflicts.some((message) => message.includes('Common')))
+    else {
+      assert.deepEqual(plan.install, [{ name: 'Sensor', version: '1.0.0' }])
+      assert.deepEqual(plan.conflicts, [])
+    }
+  }
+})
+
+test('ESPUI в depends подтягивает сервер и транспорт нужной платы', () => {
+  const catalog = [
+    { name: 'Panel', version: '1.0.0', architectures: ['*'], depends: ['ESPUI'] },
+    ...['ESPUI', 'ESP Async WebServer', 'Async TCP', 'ESP Async TCP'].map((name) => ({ name, version: '1.0.0', architectures: ['*'] }))
+  ]
+  const declared = [{ name: 'Panel' }]
+  for (const [arch, transport] of [['esp32', 'Async TCP'], ['esp8266', 'ESP Async TCP']]) {
+    const have = new Map()
+    const plan = resolveDependencyPlan({ headers: [], availableHeaders: new Set(), installed: have, declared, arch, index: catalog })
+    resolveTransitivePlan(plan, have, new Map(), [], declared, catalog, [], arch, true)
+    assert.deepEqual(plan.install.map(({ name }) => name), ['Panel', 'ESPUI', 'ESP Async WebServer', transport])
   }
 })

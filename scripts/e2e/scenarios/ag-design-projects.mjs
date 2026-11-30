@@ -86,16 +86,22 @@ export default {
     await openWeb(page)
     await page.click('[data-testid=wd-return]')
     await page.click({ sel: '.wd-pal-item', text: 'Текст' })
-    await page.waitFor(`document.querySelector('[data-testid=toast]')?.textContent.includes('web_design.json изменился вне конструктора')`)
+    await page.waitFor(`document.querySelector('[data-testid=toast][role=alert]')?.textContent.includes('web_design.json изменился на диске. Сохранение остановлено.')`)
     assertEq(readText(webFile), externalWeb, 'автосохранение не затирает внешнюю правку веб-страницы')
     await page.click('[data-testid=wd-insert]')
+    const insertDialog = '[data-testid=wd-insert-dialog]'
     const insert = '[data-testid=wd-insert-confirm]'
+    const armed = `${insertDialog} [data-testid=uib-insert-armed]`
+    const result = '[data-testid=wd-insert-result]'
     await page.click(insert)
-    if (!(await page.exists('[data-testid=wd-insert-result]'))) await page.click(insert)
-    await page.waitExists('[data-testid=wd-insert-result]')
+    // Второй клик нужен только при явном запросе подтверждения, пока запись ещё не началась.
+    await page.waitExists(`${armed}, ${result}`)
+    if (await page.exists(armed)) await page.click(insert)
+    await page.waitExists({ sel: `${result}.err`, text: 'Не удалось записать web_design.json.' })
     assertEq(readText(webFile), externalWeb, 'подключение не затирает внешнюю правку')
     assert(!existsSync(join(a, 'web_generated.h')), 'при конфликте подключения заголовок не создан')
-    await page.key('Escape')
+    await page.click({ within: insertDialog, sel: 'button', text: 'Отмена' })
+    await page.waitGone(insertDialog)
     await page.click('[data-testid=hdr-close-project]')
     await page.click({ sel: '[role=dialog] button', text: 'Остаться в проекте' })
     await page.waitGone('[role=dialog]')
@@ -117,7 +123,7 @@ export default {
     const externalUi = JSON.stringify(ui)
     writeFileSync(uiFile, externalUi)
     await page.click('[data-testid=uib-pal][data-type=slider]')
-    await page.waitFor(`document.querySelector('[data-testid=toast]')?.textContent.includes('ui.json изменился вне конструктора')`)
+    await page.waitFor(`document.querySelector('[data-testid=toast][role=alert]')?.textContent.includes('ui.json изменился на диске. Сохранение остановлено.')`)
     await page.click('[data-testid=hdr-close-project]')
     await page.click({ sel: '[role=dialog] button', text: 'Продолжить без правок страницы' })
     await page.waitExists('[data-testid=start-screen]')

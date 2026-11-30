@@ -19,16 +19,17 @@ export default {
   projects: ['NoOcd'],
   env: {
     AVRIDE_PRO_PROBES: '[]',
+    AVRIDE_PRO_NO_OPENOCD: '1',
     AVRIDE_PRO_INSTALL_PLAN: JSON.stringify({ tag: 'v0.12.0-7', file: 'xpack-openocd-0.12.0-7-win32-x64.zip', size: 3225998, url: 'https://example.invalid/x.zip', sha256: SHA, source: 'github.com/xpack-dev-tools/openocd-xpack (релиз v0.12.0-7)', license: 'GPL-2.0' })
   },
-  async run({ page, log }) {
+  async run({ page }) {
     await page.click({ sel: '[data-testid=start-recent]', text: 'NoOcd' })
     await page.waitExists('[data-testid=header][data-mode=pro]', { timeout: 40000 })
     await page.waitFor(`/не найден/.test(document.querySelector('[data-testid=pro-probe]')?.innerText ?? '')`, { what: 'ST-Link не найден в шапке' })
     await openWorkspaceTool(page, 'hw')
     await page.waitExists('[data-testid=hw-panel]')
-    await page.waitFor(`!!document.querySelector('[data-testid=hw-openocd]')?.innerText`, { what: 'проверка инструментов' })
-    if (!/не найден/i.test(await page.text('[data-testid=hw-openocd]'))) { log('на этом компьютере OpenOCD уже найден — проверка установки пропущена'); return }
+    await page.waitFor(`/^(Не найден|Найден)/.test(document.querySelector('[data-testid=hw-openocd]')?.innerText ?? '')`, { what: 'поиск OpenOCD завершён' })
+    assertEq(await page.text('[data-testid=hw-openocd]'), 'Не найден', 'тестовая среда скрывает OpenOCD')
 
     // ST-Link не найден — одно главное действие и пошаговая подсказка
     assertEq(await page.count('[data-testid=hw-install]'), 1, 'одно действие установки OpenOCD')

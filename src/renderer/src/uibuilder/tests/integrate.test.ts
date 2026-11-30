@@ -1,9 +1,53 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { addCallbackStub, diffHunks, lineDiff, planIntegration } from '../sketch/integrate'
+import { addCallbackStub, diffHunks, lineDiff, integrationDiff, localPageReference, planIntegration } from '../sketch/integrate'
 import { parseSketch } from '../sketch/parse'
 import { resolveProject } from '../sketch/resolve'
 import { createDefaultProject, createElement, validate } from '../core/index'
+
+test('замена вызова в теле if оставляет пустой оператор на его месте', () => {
+  const code = '#include "web_generated.h"\nvoid setup() {\n  if (enableWeb)\n    wdBegin();\n  initSensor();\n}\nvoid loop() { wdLoop(); }\n'
+  const plan = planIntegration(code, 'ui', { replaceOther: true })
+  assert.ok(plan.changed)
+  assert.match(plan.code, /if \(enableWeb\)\s*;\s*initSensor\(\);/)
+  assert.doesNotMatch(plan.code, /wdBegin\(/)
+})
+
+test('вставка проходит мимо выключенных функций и сырого литерала с фигурной скобкой', () => {
+  const old = '#if 0\nvoid setup() { ui_setup(); }\nvoid loop() { ui_loop(); }\n#endif\n'
+  const raw = 'const char* css = u8R"sample(p {\n  color: red;\n}\n)sample";'
+  const code = old + 'void setup() {\n  ' + raw + '\n}\nvoid loop() {}\n'
+  const plan = planIntegration(code, 'ui')
+  assert.ok(plan.changed)
+  assert.ok(plan.code.includes(old))
+  assert.ok(plan.code.includes(raw))
+  assert.match(plan.code.slice(plan.code.indexOf(raw) + raw.length), /ui_setup\(\);\s*\/\/[^\n]*\n}\nvoid loop\(\) \{ ui_loop\(\);/)
+  assert.equal(planIntegration(plan.code, 'ui').changed, false)
+})
+
+test('неизвестная ветка с другим setup требует ручного подключения', () => {
+  const code = '#if USE_A\nvoid setup() {}\n#else\nvoid setup() {}\n#endif\nvoid loop() {}\n'
+  const plan = planIntegration(code)
+  assert.equal(plan.code, code)
+  assert.match(plan.error ?? '', /несколько вариантов setup/)
+})
+
+test('поиск подключения в локальном заголовке пропускает выключенную ветку', () => {
+  assert.equal(localPageReference('#if 0\n#include "ui_generated.h"\n#endif\nvoid setupPanel(){ ui_setup(); }', 'ui'), 4)
+  assert.equal(localPageReference('#if 0\nvoid setupPanel(){ ui_setup(); }\n#endif', 'ui'), null)
+})
+
+test('переменная после действующего include даёт ошибку с обеими строками', () => {
+  const project = createDefaultProject('esp32')
+  project.variables.push({ name: 'on', type: 'bool', init: 'false', external: true })
+  const el = createElement('switcher', project)
+  el.binding = { kind: 'var', variable: 'on', direction: 'fromUi' }
+  project.tabs[0].elements.push(el)
+  const sketch = parseSketch('#include "ui_generated.h"\nbool on;\nvoid setup() {}\nvoid loop() {}\n')
+  const issue = resolveProject(project, sketch).issues.find((i) => i.code === 'sketch-var-after-include')
+  assert.equal(issue?.severity, 'error')
+  assert.match(issue?.message ?? '', /строке 2.*строке 1/)
+})
 
 const SKETCH = `#include <Arduino.h>
 float temperature = 21.5;
@@ -119,4 +163,59 @@ test('resolveProject: переменная из скетча, пропажа, co
   // валидатор не ругается на «зарезервированное» имя переменной из скетча и не считает её неизвестной
   const issues = validate(r.project, 'esp32')
   assert.ok(!issues.some((i) => i.code === 'bind-var-unknown'))
+})
+
+test('заголовок вставляется после закрытия условного блока', () => {
+  const source = '#ifdef ESP8266\n#if 1\n#include <ESP8266WiFi.h>\n#endif\n#endif\nvoid setup() {}\nvoid loop() {}\n'
+  const plan = planIntegration(source, 'web')
+  assert.match(plan.code, /#endif\n#endif\n#include "web_generated.h"/)
+})
+
+test('diff по позициям вставок показывает небольшой набор изменений в длинном скетче', () => {
+  const source = 'void setup() {\n' + '  count++;\n'.repeat(10_000) + '}\nvoid loop() {}\n'
+  const plan = planIntegration(source, 'web')
+  const diff = integrationDiff(source, plan)
+  assert.equal(diff.filter((l) => l.kind === 'same' && l.text.includes('count++')).length, 10_000)
+  assert.ok(diff.filter((l) => l.kind !== 'same').length < 10)
+  assert.equal(diff.filter((l) => l.kind !== 'del').map((l) => l.text).join('\n') + '\n', plan.code)
+})
+
+test('замена страницы сохраняет комментарий после вызова wdLoop', () => {
+  const code = '#include "./web_generated.h"\nvoid setup() { wdBegin(); }\nvoid loop() {\n  wdLoop(); /* пояснение\n  продолжение */\n}\n'
+  const result = planIntegration(code, 'ui', { replaceOther: true })
+  assert.equal(result.error, undefined)
+  assert.match(result.code, /\/\* пояснение\n  продолжение \*\//)
+  assert.doesNotMatch(result.code, /wdLoop\(\)/)
+})
+
+test('условные ветки с общей скобкой и шаблон перед setup сохраняют обе точки входа', () => {
+  const code = 'template<class T> T twice(T x) { return x + x; }\n' +
+    'void setup() {\n#ifdef ESP32\n  if (a) {\n#else\n  if (b) {\n#endif\n    f();\n  }\n}\nvoid loop() {}\n'
+  const result = planIntegration(code)
+  assert.equal(result.error, undefined)
+  assert.equal(result.code.match(/void (setup|loop)\(/g)?.length, 2)
+  assert.match(result.code, /f\(\);\n  }\n *ui_setup\(\);[^\n]*\n}/)
+  assert.match(result.code, /void loop\(\) \{ ui_loop\(\);/)
+  assert.ok(planIntegration(code.replace('if (b) {', 'f();')).error)
+  assert.ok(planIntegration('void setup() { f();').error)
+})
+
+test('пространство имён и многострочный комментарий не ломают вставку', () => {
+  const code = 'namespace cfg { constexpr int led = 2; }\nint sensor; /* показания\nдатчика */\nvoid setup() {}\nvoid loop() {}\n'
+  const info = parseSketch(code)
+  assert.ok(info.setup && info.loop)
+  const plan = planIntegration(code, 'ui')
+  assert.equal(plan.error, undefined)
+  assert.match(plan.code, /датчика \*\/\n#include "ui_generated.h"/)
+  assert.equal(plan.code.match(/void setup\(/g)?.length, 1)
+  assert.equal(plan.code.match(/void loop\(/g)?.length, 1)
+})
+
+test('именованный пин должен быть объявлен до подключения страницы', () => {
+  const model = createDefaultProject('esp32')
+  const relay = createElement('switcher', model)
+  relay.binding = { kind: 'pin', pin: 25, pinName: 'relayPin', direction: 'toPin', mode: 'digital' }
+  model.tabs[0].elements.push(relay)
+  const code = '#include "ui_generated.h"\nconst int relayPin = 25;\nvoid setup() {}\nvoid loop() {}\n'
+  assert.ok(resolveProject(model, parseSketch(code)).issues.some((issue) => issue.code === 'sketch-pin-after-include'))
 })

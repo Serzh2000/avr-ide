@@ -16,6 +16,7 @@ type Step = 0 | 1 | 2
 
 function FlashTask(): ReactNode {
   const [step, setStep] = useState<Step>(() => useHw.getState().flash.status === 'running' ? 2 : 0)
+  const [target, setTarget] = useState<{ id: string; serial: string } | null>(null)
   const stage = useRef<HTMLElement>(null)
   const [artifact, setArtifact] = useState<{ config: string; elf: string | null; error?: string } | null>(null)
   const config = useProStore((s) => s.config)
@@ -48,15 +49,23 @@ function FlashTask(): ReactNode {
   const label = programmerLabel(kind)
   const mine = probesOfKind(probes, kind)
   const others = probes.filter((p) => p.kind !== kind)
-  const probe = mine.find((p) => p.id === prefs.probeId) ?? mine[0]
-  const readyProbe = !!probe && probe.driver !== 'missing'
+  const probe = step === 2 ? mine.find((p) => p.id === target?.id && p.serial === target.serial)
+    : mine.find((p) => p.id === prefs.probeId) ?? mine[0]
+  const readyProbe = !!probe?.serial && probe.driver !== 'missing'
   const elf = artifact?.config === config ? artifact.elf : null
   const locked = installing || running
   const canWrite = !!project && readyProbe && !!tools?.openocd && !!elf && !occupied && !building
-  const canErase = !!project && readyProbe && !!tools?.openocd && !occupied && !building
+  const canErase = !!project && readyProbe && !!probe.serial && !!tools?.openocd && !occupied && !building
 
-  const write = (): void => { if (canWrite && !locked) void flashNow(config) }
-  const forward = (): void => setStep(step === 0 ? 1 : 2)
+  const write = (): void => { if (canWrite && !locked && target) void flashNow(config, target) }
+  const erase = (): void => { if (canErase && !locked && probe?.id === prefs.probeId) void eraseAll(config, project?.target.chip) }
+  const forward = (): void => {
+    if (step === 0) setStep(1)
+    else if (probe?.serial) { setTarget({ id: probe.id, serial: probe.serial }); setStep(2) }
+  }
+  useEffect(() => {
+    if (step === 2 && target && !probe && !running) setStep(1)
+  }, [step, target, probe, running])
   const back = (): void => setStep(step === 2 ? 1 : 0)
   const canNext = step === 0 ? !!tools?.openocd && install.status !== 'confirm' : readyProbe
 
@@ -167,7 +176,7 @@ function FlashTask(): ReactNode {
               <div className="hw-card-title">{flash.label || 'Выполняется…'}</div>
               <div className="hw-bar" role="progressbar" aria-label="Прошивка" aria-valuenow={Math.round(flash.fraction * 100)}><i style={{ width: flash.fraction * 100 + '%' }} /></div>
             </div>
-          ) : flash.status === 'error' && flash.error ? <ErrorCard e={flash.error} onRetry={canWrite ? write : undefined} />
+          ) : flash.status === 'error' && flash.error ? <ErrorCard e={flash.error} onRetry={flash.operation === 'erase' ? (canErase ? erase : undefined) : (canWrite ? write : undefined)} />
             : flash.status === 'ok' ? (
               <div className="hw-card ok" data-testid="hw-done" role="status">
                 <div className="hw-card-title"><Icon name="check" size={15} /> {flash.wrote ? 'Плата прошита' : flash.label}</div>
@@ -183,8 +192,8 @@ function FlashTask(): ReactNode {
           </div>}
           {!running && <details className="flash-settings">
             <summary>Стирание памяти</summary>
-            <p className="dim">Полное стирание удалит программу с платы. Потребуется подтверждение.</p>
-            <Button variant="danger" disabled={!canErase} data-testid="hw-erase" onClick={() => void eraseAll(config)}>Стереть всю память…</Button>
+            <p className="dim">Полное стирание удалит программу с платы. Для стирания выберите программатор с серийным номером.</p>
+            <Button variant="danger" disabled={!canErase} data-testid="hw-erase" onClick={erase}>Стереть всю память…</Button>
           </details>}
         </section>}
       </Dialog>

@@ -1,26 +1,51 @@
+import { chipRecordForProject, copyIntoProject, gitBlobSha1, supportPlanFor } from '../support/support'
 // Юнит-тесты сборки Pro-режима: ключи gcc, план и планировщик, разбор .d / .map / size / сообщений gcc, генератор скрипта компоновки, экспорт.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import type { execStream } from './exec'
 import { ArmGccBuildProvider } from './provider'
 import { getChip } from '../../../shared/pro/chipdb'
 import { defaultProject, memoryFromChip, presetByChip } from '../project/presets'
-import { scaffoldFiles } from '../project/scaffold'
+import { STARTUP_PLACEHOLDER, scaffoldFiles } from '../project/scaffold'
 import { parseDiagnostics, relativeTo } from './diagnostics'
 import { parseDepFile } from './depfile'
 import { exportFiles } from './exportBuild'
 import { archFlags, defaultFpu, flagsFor, langOf, splitExtra } from './flags'
 import { needsCompile, needsLink, runPool } from './incremental'
 import type { FsLike } from './incremental'
-import { generateLinkerScript, linkRegions, regionName } from './linkerGen'
+import { EXTRA_RAM_INIT, EXTRA_RAM_SOURCE, generateLinkerScript, linkRegions, regionName } from './linkerGen'
 import { parseMap, parseMemoryUsage, parseSizeOutput, regionUsage, symbolFromSection, toMapReport } from './mapParse'
 import { makePlan, sourceList } from './plan'
 import type { BuildState } from './plan'
 
 const proj = (chip: string, name = 'Blink') => defaultProject(name, presetByChip(chip)!)
 const ctxOf = (chip: string, configuration = 'Debug') => ({ root: 'C:/work/My Project', project: proj(chip), configuration })
+
+test('сборка и экспорт получают инициализацию дополнительной RAM с нестандартными sources', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'avride-extra-ram-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const project = proj('STM32G474RET6')
+  project.sources = ['Core/Src']
+  assert.ok(project.target.memory.extra?.length)
+  const files = {
+    'Core/Src/main.c': 'int main(void) { return 0; }',
+    [EXTRA_RAM_INIT]: EXTRA_RAM_SOURCE,
+    [project.linkerScript]: generateLinkerScript(project.target.memory, { chip: project.target.chip })
+  }
+  for (const [rel, content] of Object.entries(files)) {
+    await mkdir(dirname(join(root, rel)), { recursive: true })
+    await writeFile(join(root, rel), content)
+  }
+  const provider = new ArmGccBuildProvider(async () => null, root)
+  const sources = await provider.walkSources(root, project)
+  assert.deepEqual(sources, ['Core/Src/main.c', EXTRA_RAM_INIT])
+  const exported = exportFiles({ project, sources })
+  assert.ok(exported.Makefile.includes(EXTRA_RAM_INIT))
+  assert.ok(exported['CMakeLists.txt'].includes(EXTRA_RAM_INIT))
+})
 
 // ---------- flags ----------
 
@@ -53,7 +78,7 @@ test('ключи конфигурации: оптимизация, -g, defines, 
 })
 
 test('splitExtra и langOf', () => {
-  assert.deepEqual(splitExtra(['-O3', '-Wl,-u,foo', '-lnosys', '-mfpu=x']), { compile: ['-O3', '-mfpu=x'], link: ['-Wl,-u,foo', '-lnosys', '-mfpu=x'] })
+  assert.deepEqual(splitExtra(['-O3', '-Wl,-u,foo', '-lnosys', '-mfpu=x'], 'Debug'), { compile: ['-O3', '-mfpu=x'], link: ['-Wl,-u,foo', '-lnosys', '-mfpu=x'] })
   assert.equal(langOf('a/b.c'), 'c')
   assert.equal(langOf('x.cpp'), 'cpp')
   assert.equal(langOf('startup.s'), 'asm')
@@ -125,8 +150,16 @@ test('инкрементальность: что пересобирается и
   assert.equal((await needsCompile(job, state, fakeFs({ ...base, 'include/a.h': undefined as never }), absToRel)).need, true, 'заголовок исчез')
   // компоновка
   const link = { ...state, link: plan.link.sig }
-  const fs = fakeFs({ ...base, [plan.link.elf]: { t: 150 }, [plan.linkerScript]: { t: 10 } })
+  const fs = fakeFs({ ...base, [plan.link.elf]: { t: 150 }, [plan.linkerScript]: { t: 10, text: 'SECTIONS { }' } })
   assert.equal(await needsLink(plan, link, false, fs), false)
+  const includes = (memoryTime?: number) => fakeFs({
+    ...base, [plan.link.elf]: { t: 150 }, [plan.linkerScript]: { t: 10, text: 'INCLUDE "parts.ld"' },
+    'parts.ld': { t: 20, text: 'INCLUDE memory.ld' },
+    ...(memoryTime === undefined ? {} : { 'memory.ld': { t: memoryTime, text: 'MEMORY { }' } })
+  })
+  assert.equal(await needsLink(plan, link, false, includes(30)), false)
+  assert.equal(await needsLink(plan, link, false, includes(200)), true)
+  assert.equal(await needsLink(plan, link, false, includes()), true)
   assert.equal(await needsLink(plan, link, true, fs), true)
   assert.equal(await needsLink(plan, { ...link, link: 'x' }, false, fs), true)
   assert.equal(await needsLink(plan, link, false, fakeFs({ ...base, [plan.link.elf]: { t: 150 }, [plan.linkerScript]: { t: 400 } })), true, 'скрипт новее')
@@ -198,6 +231,8 @@ test('скрипт компоновки: G474RE и F407VG с CCM, H743ZI с ба
   const ld = generateLinkerScript(g4, { chip: 'STM32G474RET6' })
   assert.match(ld, /CCMRAM\s+\(xrw\) : ORIGIN = 0x10000000, LENGTH = 32768/)
   assert.match(ld, /\.ccmram :/)
+  assert.match(ld, /LONG\(LOADADDR\(\.ccmram\)\); LONG\(ADDR\(\.ccmram\)\); LONG\(SIZEOF\(\.ccmram\)\);/)
+  assert.match(ld, /KEEP \(\*\(\.avride_ram_init\)\)\s+KEEP \(\*\(\.preinit_array/)
   const f4 = memoryFromChip(getChip('stm32f407vg')!)
   assert.equal(f4.ram.size, 128 * 1024)
   assert.equal(f4.extra?.[0].size, 64 * 1024)
@@ -354,7 +389,161 @@ test('очистка STM32 отклоняет перенаправленную �
   const local = join(root, 'build', 'Debug')
   await mkdir(local, { recursive: true })
   await writeFile(join(local, 'Blink.elf'), 'скопированный файл')
-  assert.equal(provider.builtElf(ctx), null)
-  await provider.clean(ctx)
-  await assert.rejects(readFile(join(local, 'Blink.elf')), { code: 'ENOENT' })
+  await writeFile(join(local, '.avride-owner'), '00000000-0000-0000-0000-000000000000')
+  assert.equal(await provider.builtElf(ctx), null)
+  await assert.rejects(provider.clean(ctx), /создана вне AVR IDE/)
+  assert.equal(await readFile(join(local, 'Blink.elf'), 'utf8'), 'скопированный файл')
+})
+
+test('экспорт отклоняет макросы и пути, которые Make и CMake не могут передать буквально', () => {
+  const project = proj('STM32F103C8T6')
+  const input = { project, sources: ['src/main.c'] }
+  project.defines = ['LIMIT=12U']
+  assert.match(exportFiles(input).Makefile, /-DLIMIT=12U/)
+  project.defines = ['LIMIT=12#U']
+  assert.throws(() => exportFiles(input), /макрос/)
+  project.defines = []
+  project.configurations.Release.defines = ['TEXT=два слова']
+  assert.throws(() => exportFiles(input), /макрос/)
+  project.configurations.Release.defines = []
+  project.configurations.Release.extraFlags = ['-DTEXT=слово#']
+  assert.throws(() => exportFiles(input), /макрос/)
+  project.configurations.Release.extraFlags = []
+  assert.throws(() => exportFiles({ ...input, sources: ['src/led#1.c'] }), /путь/)
+})
+
+test('последний успешный ELF сохраняется при ошибке и отмене, распознаётся заново и копируется для прошивки', async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), 'avride-confirmed-build-'))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+  const root = join(temp, 'project')
+  const data = join(temp, 'data')
+  const project = defaultProject('Blink', presetByChip('STM32F103C8T6')!)
+  const ctx = { root, project, configuration: 'Debug' }
+  for (const [file, content] of [[project.linkerScript, 'скрипт'], [project.startupFile, 'запуск'], ['src/main.c', 'код']]) {
+    const path = join(root, file)
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, content)
+  }
+  let attempts = 0
+  let mode: 'ok' | 'fail' | 'cancel' = 'ok'
+  const cancel = new AbortController()
+  const run: typeof execStream = async (tool, args, options) => {
+    const path = (file: string): string => join(options!.cwd!, file)
+    if (tool.endsWith('-objcopy')) await writeFile(path(args.at(-1)!), 'образ')
+    const output = args.indexOf('-o')
+    if (output >= 0) {
+      const dep = args.indexOf('-MF')
+      if (dep >= 0) {
+        await writeFile(path(args[output + 1]), 'объект')
+        await writeFile(path(args[dep + 1]), 'объект.o:\n')
+      } else {
+        const map = args.find((a) => a.startsWith('-Wl,-Map='))!.slice(9, -7)
+        assert.match(args[output + 1], /\/\.link-[^/]+\/Blink\.elf$/)
+        await writeFile(path(args[output + 1]), 'образ ' + ++attempts)
+        await writeFile(path(map), 'карта ' + attempts)
+        if (mode === 'cancel') cancel.abort()
+        if (mode !== 'ok') return { code: 1, stdout: '', stderr: '', cancelled: mode === 'cancel' }
+      }
+    }
+    return { code: 0, stdout: '', stderr: '', cancelled: false }
+  }
+  const toolchain = async () => ({ bin: temp, version: 'test', source: 'setting' as const })
+  const provider = new ArmGccBuildProvider(toolchain, data, run)
+  // Ошибка другой конфигурации проявится только при её сборке.
+  project.configurations.Release.extraFlags = ['-fplugin']
+  await assert.rejects(provider.build({ ...ctx, configuration: 'Release' }), /-fplugin.*Release/)
+  assert.ok((await provider.build(ctx)).ok)
+  const elf = join(root, 'build', 'Debug', 'Blink.elf')
+  const restarted = new ArmGccBuildProvider(toolchain, data, run)
+  assert.equal(await restarted.builtElf(ctx), elf)
+  assert.equal(await restarted.builtElf({ ...ctx, configuration: 'Release' }), null)
+  const alias = join(temp, 'alias')
+  await symlink(root, alias, 'junction')
+  assert.equal(await restarted.builtElf({ ...ctx, root: alias }), elf)
+  assert.ok((await restarted.build(ctx)).ok)
+  assert.equal(attempts, 1, 'повторная сборка использует подтверждённый ELF')
+
+  // Меняем время скрипта, чтобы запустить линковку без смены манифеста или исходников.
+  const next = new Date(Date.now() + 5000)
+  await utimes(join(root, project.linkerScript), next, next)
+  mode = 'fail'
+  assert.equal((await restarted.build(ctx)).ok, false)
+  assert.equal(await readFile(elf, 'utf8'), 'образ 1')
+  assert.equal(await readFile(join(dirname(elf), 'Blink.map'), 'utf8'), 'карта 1')
+  assert.equal(await restarted.builtElf(ctx), elf)
+  mode = 'cancel'
+  assert.equal((await restarted.build(ctx, { signal: cancel.signal })).cancelled, true)
+  assert.equal(await readFile(elf, 'utf8'), 'образ 1')
+  assert.equal(await restarted.builtElf(ctx), elf)
+
+  const snapshot = await restarted.flashSnapshot(ctx)
+  assert.ok(snapshot)
+  t.after(snapshot.dispose)
+  await writeFile(elf, 'образ 2')
+  assert.equal(await restarted.builtElf(ctx), null)
+  assert.equal(await readFile(snapshot.snapshot, 'utf8'), 'образ 1')
+
+  const objects = join(root, 'build', 'Debug', 'obj', 'src')
+  const shared = join(temp, 'shared-objects')
+  await mkdir(shared)
+  await writeFile(join(shared, 'main.c.o'), 'общий объект')
+  await rm(objects, { recursive: true })
+  await symlink(shared, objects, 'junction')
+  await assert.rejects(restarted.build(ctx), /Папка сборки перенаправлена/)
+  assert.equal(await readFile(join(shared, 'main.c.o'), 'utf8'), 'общий объект')
+  await restarted.clean(ctx)
+  await assert.rejects(readFile(elf), { code: 'ENOENT' })
+  assert.equal(await readFile(join(shared, 'main.c.o'), 'utf8'), 'общий объект')
+})
+
+test('проект L432KC запрашивает CMSIS и после подстановки доходит до ELF', async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), 'avride-l432-build-'))
+  t.after(() => rm(temp, { recursive: true, force: true }))
+  const root = join(temp, 'Nucleo')
+  const preset = presetByChip('STM32L432KCU6')!
+  const project = defaultProject('Nucleo', preset)
+  const ctx = { root, project, configuration: 'Debug' }
+  const put = async (path: string, content: string): Promise<void> => {
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, content)
+  }
+  for (const [path, text] of Object.entries(scaffoldFiles('Nucleo', preset, 'blink'))) await put(join(root, path), text)
+  assert.match(await readFile(join(root, project.startupFile), 'utf8'), new RegExp(STARTUP_PLACEHOLDER))
+  const provider = new ArmGccBuildProvider(async () => ({ bin: temp, version: 'test', source: 'setting' }), temp, async (tool, args, opts) => {
+    const out = args.indexOf('-o')
+    const dep = args.indexOf('-MF')
+    const map = args.find((arg) => arg.startsWith('-Wl,-Map='))
+    if (out >= 0) await put(join(opts!.cwd!, args[out + 1]), 'результат имитатора')
+    if (dep >= 0) await put(join(opts!.cwd!, args[dep + 1]), 'out.o:\n')
+    if (map) await put(join(opts!.cwd!, map.slice(9, -7)), 'карта имитатора')
+    if (tool.endsWith('-objcopy')) await put(join(opts!.cwd!, args.at(-1)!), 'образ имитатора')
+    return { code: 0, stdout: '', stderr: '', cancelled: false }
+  })
+  await assert.rejects(provider.preflight(ctx), (err: Error & { kind?: string }) => err.kind === 'no-support' || /нет файлов поддержки/.test(err.message))
+  const plan = supportPlanFor(chipRecordForProject(project)!, project.startupFile)!
+  const jobs = await Promise.all(plan.jobs.map(async (job, i) => {
+    const cache = join(temp, 'cache', String(i))
+    await put(cache, 'файл поддержки имитатора')
+    return { ...job, cache, sha1: gitBlobSha1(Buffer.from('файл поддержки имитатора')) }
+  }))
+  await copyIntoProject(root, jobs)
+  assert.equal((await provider.build(ctx)).ok, true)
+  assert.equal(await provider.builtElf(ctx), join(root, 'build', 'Debug', 'Nucleo.elf'))
+})
+
+test('сборка отвергает внешний junction, а Makefile чистит только свою папку', async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), 'avride-source-link-'))
+  t.after(() => rm(parent, { recursive: true, force: true }))
+  const root = join(parent, 'project')
+  const foreign = join(parent, 'foreign')
+  await mkdir(join(root, 'src'), { recursive: true })
+  await mkdir(foreign)
+  await writeFile(join(foreign, 'board.c'), 'void board(void) {}')
+  await symlink(foreign, join(root, 'src', 'shared'), process.platform === 'win32' ? 'junction' : 'dir')
+  const project = proj('STM32F103C8T6')
+  const provider = new ArmGccBuildProvider(async () => null, root)
+  await assert.rejects(provider.walkSources(root, project), /за пределы/)
+  const makefile = exportFiles({ project, sources: ['src/main.c'] }).Makefile
+  assert.match(makefile, /override BUILD := \.avride-make\/\$\(CONFIG\)/)
+  assert.match(makefile, /clean:[\s\S]*?\.avride-make-owner[\s\S]*?rm -rf -- '\$\(BUILD\)'/)
 })

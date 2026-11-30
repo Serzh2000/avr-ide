@@ -340,7 +340,7 @@ test('генерация F103C8: тактирование 72 МГц от HSE ч�
   assert.match(clk, /FLASH->ACR = \(FLASH->ACR & ~FLASH_ACR_LATENCY_Msk\) \| FLASH_ACR_PRFTBE \| 2u;/)
   assert.match(clk, /\(9u - 2u\) << RCC_CFGR_PLLMULL_Pos\) \| RCC_CFGR_PLLSRC;/)
   assert.match(clk, /RCC_CFGR_HPRE_DIV1 \| RCC_CFGR_PPRE1_DIV2 \| RCC_CFGR_PPRE2_DIV1/)
-  assert.match(clk, /SystemCoreClock = CLOCK_SYSCLK_HZ;/)
+  assert.match(clk, /SystemCoreClock = CLOCK_HCLK_HZ;/)
   assert.match(file(p, 'include/clock.h'), /#define CLOCK_PCLK1_HZ   36000000u/)
   assert.match(file(p, 'src/uart.c'), /CLOCK_PCLK2_HZ/, 'USART1 на APB2')
 })
@@ -546,4 +546,14 @@ test('файл с переводами строк CRLF не считается �
   const first = plan(c)
   const disk = Object.fromEntries(first.files.map((f) => [f.path, f.content.replace(/\n/g, '\r\n')]))
   assert.ok(plan(c, disk).files.every((f) => f.status === 'same'))
+})
+
+test('AHB /2: SysTick использует 36 МГц при SYSCLK 72 МГц', () => {
+  const base = setClock(baseConfig('stm32f103c8'), { source: 'pll', pllSource: 'hse', hseHz: 8e6 })
+  const clock = autoClock(chip('stm32f103c8'), base.clock, 72e6)!.cfg
+  const p = plan(setClock(base, { ...clock, ahbDiv: 2 }))
+  assert.ok(p.ok, p.blocked ?? '')
+  assert.match(file(p, 'include/clock.h'), /CLOCK_HCLK_HZ\s+36000000u/)
+  assert.match(file(p, 'src/clock.c'), /SystemCoreClock = CLOCK_HCLK_HZ;/)
+  assert.match(file(p, 'src/board.c'), /SysTick_Config\(SystemCoreClock \/ 1000u\)/)
 })

@@ -9,6 +9,7 @@ export interface TreeNode {
 
 export interface ProjectInfo {
   root: string
+  revision: number
   name: string
   kind: 'arduino' | 'stm32'
   /** Главный .ino (name.ino, иначе первый .ino в корне) или null */
@@ -17,6 +18,7 @@ export interface ProjectInfo {
   fqbn: string | null
   /** Порт из sketch.yaml (default_port) или null */
   port: string | null
+  warning?: string
 }
 
 export interface RecentItem {

@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  var CFG = {"ws":"/ws","rc":5000,"tx":{"online":"Онлайн","offline":"Нет связи","connecting":"Подключение…","on":"Вкл","off":"Выкл","needSsid":"Введите имя сети","sent":"Отправлено на устройство","noconn":"Нет связи с устройством","otaNoFile":"Выберите файл","otaOk":"Загружено, устройство перезапускается","otaErr":"Ошибка загрузки"},"pg":["main"],"b":[{"i":"b_bd_st","t":"badge","k":"status","in":0,"out":1},{"i":"b_clk","t":"clock","cm":"browser","sec":1,"h12":0,"date":0},{"i":"b_t_t","t":"sensor","k":"temp","in":0,"out":1,"u":"°C","d":1},{"i":"b_t_h","t":"sensor","k":"hum","in":0,"out":1,"u":"%","d":0},{"i":"b_t_p","t":"sensor","k":"pres","in":0,"out":1,"u":"гПа","d":0},{"i":"b_t_l","t":"sensor","k":"lux","in":0,"out":1,"u":"лк","d":0},{"i":"b_ch1","t":"chart","k":"temp","in":0,"out":1,"u":"°C","d":1,"min":10,"max":40,"pts":90,"fill":1},{"i":"b_g_v","t":"gauge","k":"vbat","in":0,"out":1,"u":"В","d":2,"min":3,"max":4.2},{"i":"b_pr_h","t":"progress","k":"heap","in":0,"out":1,"u":"КБ","d":0,"min":0,"max":320},{"i":"b_ch2","t":"chart","k":"hum","in":0,"out":1,"u":"%","d":0,"min":0,"max":100,"pts":90,"fill":1},{"i":"b_lg","t":"log","k":"events","in":0,"out":1,"n":50},{"i":"b_tbl","t":"table","cells":[["1-1","{rssi} дБм",["rssi"]],["2-1","{heap} КБ",["heap"]],["3-1","{uptime} с",["uptime"]]]}]};
+  var CFG = {"ws":"/ws","commandBytes":512,"rc":5000,"tx":{"online":"Онлайн","offline":"Нет связи","connecting":"Подключение…","on":"Вкл","off":"Выкл","needSsid":"Введите имя сети","sent":"Отправлено на устройство","noconn":"Нет связи с устройством","otaNoFile":"Выберите файл","otaOk":"Загружено, устройство перезапускается","otaErr":"Ошибка загрузки","tooLong":"Слишком длинный текст. Сократите его.","applied":"Устройство приняло значение","rejected":"Устройство отклонило команду","busy":"Устройство занято. Повторите ввод.","noReply":"Устройство не подтвердило изменение"},"pg":["main"],"b":[{"i":"b_bd_st","t":"badge","k":"status","in":0,"out":1},{"i":"b_clk","t":"clock","cm":"browser","sec":1,"h12":0,"date":0},{"i":"b_t_t","t":"sensor","k":"temp","in":0,"out":1,"u":"°C","d":1},{"i":"b_t_h","t":"sensor","k":"hum","in":0,"out":1,"u":"%","d":0},{"i":"b_t_p","t":"sensor","k":"pres","in":0,"out":1,"u":"гПа","d":0},{"i":"b_t_l","t":"sensor","k":"lux","in":0,"out":1,"u":"лк","d":0},{"i":"b_ch1","t":"chart","k":"temp","in":0,"out":1,"u":"°C","d":1,"min":10,"max":40,"pts":90,"fill":1},{"i":"b_g_v","t":"gauge","k":"vbat","in":0,"out":1,"u":"В","d":2,"min":3,"max":4.2},{"i":"b_pr_h","t":"progress","k":"heap","in":0,"out":1,"u":"КБ","d":0,"min":0,"max":320},{"i":"b_ch2","t":"chart","k":"hum","in":0,"out":1,"u":"%","d":0,"min":0,"max":100,"pts":90,"fill":1},{"i":"b_lg","t":"log","k":"events","in":0,"out":1,"n":50},{"i":"b_tbl","t":"table","cells":[["1-1","{rssi} дБм",["rssi"]],["2-1","{heap} КБ",["heap"]],["3-1","{uptime} с",["uptime"]]]}]};
   var tx = CFG.tx;
   var root = document.documentElement;
   var q = function (s, r) { return (r || document).querySelector(s); };
@@ -32,19 +32,21 @@
   function cv(c, v) { return c.num ? Number(v) : v; }
   function throttle(fn, ms) {
     var last = 0, tm = 0, pend;
-    return function (v) {
+    function sendThrottled(v) {
       var now = Date.now();
       clearTimeout(tm);
       if (now - last >= ms) { last = now; fn(v); }
       else { pend = v; tm = setTimeout(function () { last = Date.now(); fn(pend); }, ms - (now - last)); }
-    };
+    }
+    sendThrottled.cancel = function () { clearTimeout(tm); pend = undefined; last = 0; };
+    return sendThrottled;
   }
 
   /* ---------- WebSocket ---------- */
   var H = Object.create(null);
   function on(k, fn) { if (!k) return; (H[k] = H[k] || []).push(fn); }
   function emit(k, v, st) { var l = H[k]; if (l) for (var i = 0; i < l.length; i++) l[i](v, st); }
-  var ws = null, isOpen = false, delay = 500;
+  var ws = null, isOpen = false, delay = 500, serial = 0, acks = Object.create(null);
   function setStatus(s) {
     var el = document.getElementById('wd-status');
     if (!el) return;
@@ -52,9 +54,24 @@
     var sp = q('span', el);
     if (sp) sp.textContent = tx[s];
   }
-  function send(k, v) {
-    if (!k || !ws || !isOpen) return false;
-    try { ws.send(JSON.stringify({ t: 'set', k: k, v: v })); return true; } catch (e) { return false; }
+  function send(k, v, hold, done) {
+    return transmit(hold ? 'hold' : 'set', k, v, done);
+  }
+  function transmit(t, k, v, done) {
+    var n = done ? ++serial : 0;
+    var body = JSON.stringify({ t: t, n: n, k: k, v: v });
+    if (new TextEncoder().encode(body).length > CFG.commandBytes) { if (done) done(tx.tooLong); return false; }
+    if (!k || !ws || !isOpen) { if (done) done(tx.noconn); return false; }
+    try { ws.send(body); } catch (e) { if (done) done(tx.noconn); return false; }
+    if (done) acks[n] = { done: done, timer: setTimeout(function () { finish(n, tx.noReply); }, 3000) };
+    return true;
+  }
+  function finish(n, message) {
+    var pending = acks[n];
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    delete acks[n];
+    pending.done(message);
   }
   function retry() { setTimeout(connect, delay); delay = Math.min(delay * 2, CFG.rc); }
   function connect() {
@@ -62,7 +79,12 @@
     try { ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + CFG.ws); }
     catch (e) { setStatus('offline'); retry(); return; }
     ws.onopen = function () { isOpen = true; delay = 500; setStatus('online'); };
-    ws.onclose = function () { isOpen = false; setStatus('offline'); retry(); };
+    ws.onclose = function () {
+      isOpen = false; setStatus('offline');
+      for (var n in acks) finish(n, tx.noconn);
+      document.dispatchEvent(new Event('wd-disconnect'));
+      retry();
+    };
     ws.onerror = function () { try { ws.close(); } catch (e) {} };
     ws.onmessage = function (ev) {
       var m;
@@ -71,6 +93,15 @@
       if (m.t === 'state' && m.v && typeof m.v === 'object') {
         for (var k in m.v) if (Object.prototype.hasOwnProperty.call(m.v, k)) emit(k, m.v[k], true);
       } else if (m.t === 'set' && typeof m.k === 'string') emit(m.k, m.v, false);
+      else if (m.t === 'ack') {
+        var message = m.ok ? tx.applied : m.e === 'busy' ? tx.busy : tx.rejected;
+        if (m.n) finish(m.n, message);
+        else if (!m.ok) {
+          var status = document.getElementById('wd-status');
+          var detail = status && q('span', status);
+          if (detail) detail.textContent = message;
+        }
+      }
     };
   }
 

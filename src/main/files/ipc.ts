@@ -1,26 +1,41 @@
+import { mainSketchName } from '../cli/sketch'
 // IPC файлов и проектов. Все пути от renderer проверяются: запись, переименование, удаление
 // и чтение разрешены только внутри открытой папки проекта (с учётом симлинков).
 import { BrowserWindow, dialog, ipcMain, shell } from 'electron'
-import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from 'fs/promises'
+import { lstat, mkdir, readdir, readFile, stat, writeFile } from 'fs/promises'
 import { basename, dirname, join, resolve } from 'path'
 import { suggestSketchName, validateSketchName } from './naming'
 import { isInside, isSketchFileName, isValidEntryName } from './paths'
+import { MAX_EDITOR_BYTES as MAX_READ, checkedPath, decodeUtf8, editorTextForSave, identifyRoot, missing, moveNoReplace, readOptional, verifyRoot, withFileLock, writeAtomic } from './safe-file'
+import type { RootIdentity } from './safe-file'
+import { MAX_SKETCH_YAML_BYTES, readSketchYaml } from './read-sketchyaml'
 import { SKETCH_YAML, buildSketchYaml, isFqbn, parseSketchYaml, updateSketchYaml } from './sketchyaml'
 import { addRecent, getRecent, getSketchbook, removeRecent, setRecentBoard, setSketchbook } from './store'
 import { EMPTY_SKETCH } from './templates'
 import type { CliResult } from '../cli/types'
 import type { ProjectInfo, TreeNode } from './types'
+import { BLOCKS_FILE, BLOCKS_LEGACY_MAX_BYTES, BLOCKS_MAX_BYTES } from '../../shared/blocks-limits'
 import { PROJECT_FILE } from '../pro/project/types'
 
-const MAX_READ = 4 * 1024 * 1024
+async function editableBytes(path: string, limit = MAX_READ): Promise<Buffer | null> {
+  const info = await stat(path).catch((e) => { if (!missing(e)) throw e; return null })
+  if (!info) return null
+  if (!info.isFile() || info.size > limit) throw new UserError('Для сохранения нужен обычный текстовый файл подходящего размера.')
+  const bytes = await readOptional(path)
+  if (bytes && (bytes.length > limit || bytes.subarray(0, 8000).includes(0))) throw new UserError('Этот файл нельзя сохранить в текстовом редакторе.')
+  return bytes
+}
+
 const MAX_TREE_ENTRIES = 4000
 const MAX_TREE_DEPTH = 8
-const HIDDEN = new Set(['.git', 'node_modules', '.DS_Store', 'Thumbs.db'])
+const HIDDEN = new Set(['.git', 'node_modules', '.DS_Store', 'Thumbs.db', '.avride-blocks-pending.json'])
 const NAME_HELP = 'Недопустимое имя: нельзя использовать \\ / : * ? " < > | и зарезервированные имена Windows.'
 
 let root: string | null = null
 let rootRevision = 0
+let rootIdentity: RootIdentity | null = null
+let openRequest = 0
+export const beginOpenProject = (): number => ++openRequest
 /** Папки, которые пользователь выбрал сам (диалогом) в этой сессии — их можно открывать/использовать как родителя. */
 const picked = new Set<string>()
 const norm = (p: string): string => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p))
@@ -37,7 +52,7 @@ export async function guard<T>(fn: () => Promise<T>): Promise<CliResult<T>> {
   } catch (e) {
     if (e instanceof UserError) return fail(e.message)
     const code = (e as NodeJS.ErrnoException)?.code
-    if (code === 'ENOENT') return fail('Файл или папка не найдены.')
+    if (code === 'ENOENT') return { ...fail('Файл или папка не найдены.'), notFound: true }
     if (code === 'EACCES' || code === 'EPERM') return fail('Нет доступа (файл занят или защищён от записи).')
     if (code === 'EEXIST') return fail('Файл или папка с таким именем уже существует.')
     return fail('Ошибка файловой операции: ' + String((e as Error)?.message ?? e))
@@ -45,76 +60,69 @@ export async function guard<T>(fn: () => Promise<T>): Promise<CliResult<T>> {
 }
 
 export function needRoot(): string {
-  if (!root) throw new UserError('Сначала откройте папку проекта.')
+  if (!root || !rootIdentity) throw new UserError('Сначала откройте папку проекта.')
+  verifyRoot(root, rootIdentity)
   return root
 }
 
-export function openedProject(): { root: string; revision: number } {
-  return { root: needRoot(), revision: rootRevision }
-}
-
-/** Реальный путь ближайшего существующего предка + остаток (для ещё не созданных файлов). */
-async function realOf(p: string): Promise<string> {
-  const abs = resolve(p)
-  let cur = abs
-  for (;;) {
-    try {
-      return join(await realpath(cur), abs.slice(cur.length))
-    } catch {
-      const up = dirname(cur)
-      if (up === cur) return abs
-      cur = up
-    }
-  }
+export function openedProject(): { root: string; revision: number; identity: RootIdentity } {
+  return { root: needRoot(), revision: rootRevision, identity: rootIdentity! }
 }
 
 /** Путь должен быть внутри проекта (лексически и по реальному пути). */
 export async function inside(p: unknown, allowRoot = false): Promise<string> {
-  const r = needRoot()
+  const { root: r, identity } = openedProject()
   if (typeof p !== 'string' || !p || !isInside(r, p)) throw new UserError('Путь вне папки проекта — операция запрещена.')
   const abs = resolve(p)
   if (!allowRoot && norm(abs) === norm(r)) throw new UserError('Нельзя выполнить операцию над корневой папкой проекта.')
-  const realRoot = await realpath(r)
-  if (!isInside(realRoot, await realOf(abs))) throw new UserError('Путь выходит за пределы проекта (символическая ссылка).')
+  await checkedPath(r, abs, identity)
   return abs
 }
 
 async function findMain(dir: string): Promise<string | null> {
   try {
     const names = (await readdir(dir)).filter((n) => n.toLowerCase().endsWith('.ino'))
-    const want = basename(dir).toLowerCase() + '.ino'
-    const n = names.find((x) => x.toLowerCase() === want) ?? names.sort()[0]
+    const n = mainSketchName(dir, names) ?? names.sort()[0]
     return n ? join(dir, n) : null
   } catch {
     return null
   }
 }
 
-export async function openRoot(dir: string): Promise<ProjectInfo> {
+export async function openRoot(dir: string, request: number): Promise<ProjectInfo> {
   const abs = resolve(dir)
-  const s = await stat(abs).catch(() => null)
-  if (!s?.isDirectory()) throw new UserError('Папка не найдена.')
+  const identity = await identifyRoot(abs)
+  const [cfg, manifest, mainFile] = await Promise.all([
+    readConfig(identity.path),
+    stat(join(identity.path, PROJECT_FILE)).catch(() => null),
+    findMain(identity.path)
+  ])
+  if (request !== openRequest) throw new UserError('Уже открыт другой проект.')
+  const current = await identifyRoot(abs)
+  if (current.path !== identity.path || current.dev !== identity.dev || current.ino !== identity.ino) {
+    throw new UserError('Папка проекта изменилась. Откройте проект заново.')
+  }
+  if (request !== openRequest) throw new UserError('Уже открыт другой проект.')
+  await addRecent(abs, cfg.fqbn).catch(() => undefined)
+  if (request !== openRequest) throw new UserError('Уже открыт другой проект.')
+  const after = await identifyRoot(abs)
+  if (after.path !== identity.path || after.dev !== identity.dev || after.ino !== identity.ino) {
+    throw new UserError('Папка проекта изменилась. Откройте проект заново.')
+  }
+  if (request !== openRequest) throw new UserError('Уже открыт другой проект.')
   root = abs
-  rootRevision++
-  const cfg = await readConfig(abs)
-  const manifest = await stat(join(abs, PROJECT_FILE)).catch(() => null)
-  addRecent(abs, cfg.fqbn)
-  return { root: abs, name: basename(abs), kind: manifest?.isFile() ? 'stm32' : 'arduino', mainFile: await findMain(abs), fqbn: cfg.fqbn, port: cfg.port }
+  rootIdentity = identity
+  return { root: abs, revision: ++rootRevision, name: basename(abs), kind: manifest?.isFile() ? 'stm32' : 'arduino',
+    mainFile: mainFile && join(abs, basename(mainFile)), ...cfg }
 }
 
-/** Плата и порт проекта из sketch.yaml (нет файла или он нечитаем — пусто). */
-async function readConfig(dir: string): Promise<{ fqbn: string | null; port: string | null }> {
-  try {
-    const f = join(dir, SKETCH_YAML)
-    const s = await stat(f)
-    if (!s.isFile() || s.size > 256 * 1024) return { fqbn: null, port: null }
-    return parseSketchYaml(await readFile(f, 'utf8'))
-  } catch {
-    return { fqbn: null, port: null }
+async function readConfig(dir: string): Promise<ReturnType<typeof parseSketchYaml> & { warning?: string }> {
+  try { return parseSketchYaml(await readSketchYaml(dir) ?? '') } catch (e) {
+    return { fqbn: null, port: null, warning: (e as Error).message }
   }
 }
 
-async function buildTree(dir: string, depth: number, budget: { n: number }): Promise<TreeNode[]> {
+async function buildTree(dir: string, depth: number, budget: { n: number }, displayed = dir): Promise<TreeNode[]> {
   let entries
   try {
     entries = await readdir(dir, { withFileTypes: true })
@@ -126,11 +134,11 @@ async function buildTree(dir: string, depth: number, budget: { n: number }): Pro
     a.isDirectory() === b.isDirectory() ? a.name.localeCompare(b.name, 'ru', { numeric: true }) : a.isDirectory() ? -1 : 1
   )
   for (const e of entries) {
-    if (HIDDEN.has(e.name) || e.isSymbolicLink()) continue
+    if (HIDDEN.has(e.name) || /^\.avride-[a-f0-9-]+(?:\.shared)?\.(?:lock(?:-[\w-]+)?|tmp)$/.test(e.name) || e.isSymbolicLink()) continue
     if (budget.n-- <= 0) break
-    const path = join(dir, e.name)
+    const path = join(displayed, e.name)
     if (e.isDirectory()) {
-      out.push({ name: e.name, path, dir: true, children: depth < MAX_TREE_DEPTH ? await buildTree(path, depth + 1, budget) : [] })
+      out.push({ name: e.name, path, dir: true, children: depth < MAX_TREE_DEPTH ? await buildTree(join(dir, e.name), depth + 1, budget, path) : [] })
     } else if (e.isFile()) {
       out.push({ name: e.name, path, dir: false })
     }
@@ -158,16 +166,18 @@ const winOf = (e: Electron.IpcMainInvokeEvent): BrowserWindow | undefined => Bro
 export function registerFilesIpc(): void {
   // ---- Проект ----
   ipcMain.handle('project:pick-open', async (e) => {
+    const request = beginOpenProject()
     const r = await dialog.showOpenDialog(winOf(e)!, { title: 'Открыть папку проекта', properties: ['openDirectory'] })
     if (r.canceled || !r.filePaths[0]) return ok<ProjectInfo | null>(null)
     return guard(async () => {
       picked.add(norm(r.filePaths[0]))
-      return openRoot(r.filePaths[0])
+      return openRoot(r.filePaths[0], request)
     })
   })
 
   /** Открыть файл: проектом становится его папка; возвращает проект и путь файла. */
   ipcMain.handle('project:pick-file', async (e) => {
+    const request = beginOpenProject()
     const r = await dialog.showOpenDialog(winOf(e)!, {
       title: 'Открыть файл скетча',
       properties: ['openFile'],
@@ -180,7 +190,7 @@ export function registerFilesIpc(): void {
     return guard(async () => {
       const file = r.filePaths[0]
       picked.add(norm(dirname(file)))
-      return { project: await openRoot(dirname(file)), file }
+      return { project: await openRoot(dirname(file), request), file }
     })
   })
 
@@ -189,23 +199,30 @@ export function registerFilesIpc(): void {
       if (typeof path !== 'string') throw new UserError('Недопустимый путь.')
       const known = getRecent().some((x) => norm(x.path) === norm(path)) || picked.has(norm(path))
       if (!known) throw new UserError('Эта папка не в списке недавних. Откройте её через «Открыть папку».')
-      return openRoot(path)
+      return openRoot(path, beginOpenProject())
     })
   )
 
   ipcMain.handle('project:close', () => {
+    beginOpenProject()
     root = null
-    rootRevision++
-    return ok(true)
+    rootIdentity = null
+    return ok(++rootRevision)
   })
 
-  ipcMain.handle('project:tree', () => guard(async () => buildTree(needRoot(), 0, { n: MAX_TREE_ENTRIES })))
+  ipcMain.handle('project:tree', (_e, revision: unknown) => guard(async () => {
+    const project = openedProject()
+    if (project.revision !== revision) throw new UserError('Проект сменился.')
+    const tree = await buildTree(project.identity.path, 0, { n: MAX_TREE_ENTRIES }, project.root)
+    if (openedProject().revision !== project.revision) throw new UserError('Проект сменился.')
+    return tree
+  }))
 
   ipcMain.handle('project:recent', () => ok(getRecent()))
-  ipcMain.handle('project:recent-remove', (_e, p: unknown) => {
-    if (typeof p === 'string') removeRecent(p)
-    return ok(true)
-  })
+  ipcMain.handle('project:recent-remove', (_e, p: unknown) => guard(async () => {
+    if (typeof p === 'string') await removeRecent(p)
+    return true
+  }))
   ipcMain.handle('project:sketchbook', () => ok(getSketchbook()))
 
   /** Сменить папку скетчей (выбирается диалогом). Возвращает новый путь или null. */
@@ -217,8 +234,10 @@ export function registerFilesIpc(): void {
     })
     if (r.canceled || !r.filePaths[0]) return ok<string | null>(null)
     picked.add(norm(r.filePaths[0]))
-    setSketchbook(r.filePaths[0])
-    return ok<string | null>(r.filePaths[0])
+    return guard(async () => {
+      await setSketchbook(r.filePaths[0])
+      return r.filePaths[0]
+    })
   })
 
   /** Выбрать произвольную папку как место для нового скетча. */
@@ -253,6 +272,7 @@ export function registerFilesIpc(): void {
       const bad = validateSketchName(name)
       if (bad) throw new UserError(bad)
       if (fqbn != null && fqbn !== '' && !isFqbn(fqbn)) throw new UserError('Недопустимый идентификатор платы.')
+      const request = beginOpenProject()
       const base = parentAllowed(parent)
       const dir = join(base, name)
       await mkdir(base, { recursive: true })
@@ -260,42 +280,86 @@ export function registerFilesIpc(): void {
       await mkdir(dir)
       await writeFile(join(dir, name + '.ino'), EMPTY_SKETCH, 'utf8')
       if (fqbn) await writeFile(join(dir, SKETCH_YAML), buildSketchYaml(fqbn as string), 'utf8')
-      return openRoot(dir)
+      return openRoot(dir, request)
     })
   )
 
-  /** Сменили плату сверху: default_fqbn записывается в sketch.yaml открытого проекта (остальные поля сохраняются). */
-  ipcMain.handle('project:set-board', (_e, fqbn: unknown) =>
+  const boardWrites = new Map<number, Promise<unknown>>()
+  ipcMain.handle('project:set-board', (_e, fqbn: unknown, expectedRevision: unknown) =>
     guard(async () => {
       if (!isFqbn(fqbn)) throw new UserError('Недопустимый идентификатор платы.')
-      const r = needRoot()
-      const file = await inside(join(r, SKETCH_YAML))
-      const old = await readFile(file, 'utf8').catch(() => '')
-      const next = updateSketchYaml(old, { fqbn })
-      if (next !== old) await writeFile(file, next, 'utf8')
-      setRecentBoard(r, fqbn)
-      return true
+      const { root: r, revision, identity } = openedProject()
+      const ensureProject = (): void => {
+        if (openedProject().revision !== revision || revision !== expectedRevision) throw new UserError('Проект сменился. Повторите действие.')
+      }
+      ensureProject()
+      const task = Promise.resolve(boardWrites.get(revision)).catch(() => undefined).then(async () => {
+        ensureProject()
+        const name = join(r, SKETCH_YAML)
+        try {
+          const file = await checkedPath(r, name, identity)
+          const old = await readSketchYaml(r)
+          const next = updateSketchYaml(old ?? '', { fqbn })
+          if (Buffer.byteLength(next) > MAX_SKETCH_YAML_BYTES) throw new UserError('Файл sketch.yaml слишком большой.')
+          if (next !== old) await writeAtomic(file, next, async () => {
+            ensureProject()
+            if (file !== await checkedPath(r, name, identity) || await readSketchYaml(r) !== old) {
+              throw new UserError('Проект или sketch.yaml изменился. Повторите действие.')
+            }
+          }, old === null)
+          await setRecentBoard(r, fqbn).catch(() => undefined)
+          return { fqbn }
+        } catch (e) {
+          ensureProject()
+          const actual = await readConfig(r)
+          return { fqbn: actual.fqbn, error: (e as Error).message }
+        }
+      })
+      boardWrites.set(revision, task)
+      try { return await task } finally {
+        if (boardWrites.get(revision) === task) boardWrites.delete(revision)
+      }
     })
   )
 
   // ---- Файлы внутри проекта ----
   ipcMain.handle('fs:read', (_e, path: unknown) =>
     guard(async () => {
-      const p = await inside(path)
+      const opened = openedProject()
+      const p = await checkedPath(opened.root, await inside(path), opened.identity)
       const s = await stat(p)
       if (!s.isFile()) throw new UserError('Это не файл.')
-      if (s.size > MAX_READ) throw new UserError('Файл слишком большой для редактора (более 4 МБ).')
+      const limit = basename(path as string).toLowerCase() === BLOCKS_FILE ? BLOCKS_LEGACY_MAX_BYTES : MAX_READ
+      if (s.size > limit) throw new UserError('Файл слишком большой для редактора.')
       const buf = await readFile(p)
+      if (buf.length > limit) throw new UserError('Файл слишком большой для редактора.')
       if (buf.subarray(0, 8000).includes(0)) throw new UserError('Бинарный файл нельзя открыть в редакторе.')
-      return { content: buf.toString('utf8').replace(/^﻿/, ''), mtime: s.mtimeMs }
+      return { content: decodeUtf8(buf).replace(/^﻿/, ''), mtime: s.mtimeMs }
     })
   )
 
-  ipcMain.handle('fs:write', (_e, path: unknown, content: unknown) =>
+  ipcMain.handle('fs:write', (_e, path: unknown, content: unknown, previous: unknown, expectedRevision: unknown) =>
     guard(async () => {
-      const p = await inside(path)
+      const opened = openedProject()
+      if (expectedRevision !== undefined && expectedRevision !== opened.revision) throw new UserError('Проект изменился.')
+      const p = await checkedPath(opened.root, await inside(path), opened.identity)
       if (typeof content !== 'string') throw new UserError('Недопустимое содержимое.')
-      await writeFile(p, content, 'utf8')
+      const blocks = basename(path as string).toLowerCase() === BLOCKS_FILE
+      const limit = blocks ? BLOCKS_LEGACY_MAX_BYTES : MAX_READ
+      const before = await editableBytes(p, limit)
+      const old = before ? decodeUtf8(before) : null
+      const bom = old?.startsWith('\uFEFF')
+      if ((old?.replace(/^\uFEFF/, '') ?? null) !== previous) {
+        throw new UserError('Файл изменился на диске. Правки остались в редакторе.')
+      }
+      const next = editorTextForSave(content, !!bom, blocks ? BLOCKS_MAX_BYTES : MAX_READ)
+      await writeAtomic(p, next, async () => {
+        if (opened.revision !== openedProject().revision || p !== await checkedPath(opened.root, path as string, opened.identity)) {
+          throw new UserError('Путь файла изменился. Попробуйте сохранить ещё раз.')
+        }
+        const current = await editableBytes(p, limit)
+        if (before ? !current?.equals(before) : current !== null) throw new UserError('Файл изменился на диске. Правки остались в редакторе.')
+      }, before === null)
       return { mtime: (await stat(p)).mtimeMs }
     })
   )
@@ -333,10 +397,11 @@ export function registerFilesIpc(): void {
       if (!isValidEntryName(newName)) throw new UserError(NAME_HELP)
       const target = join(dirname(p), newName)
       await inside(target)
-      if (norm(target) !== norm(p) && (await lstat(target).catch(() => null))) {
-        throw new UserError('Файл или папка с таким именем уже существует.')
-      }
-      await rename(p, target)
+      if (target !== p) await withFileLock(p, async (source) => {
+        await inside(p)
+        await inside(target)
+        await moveNoReplace(source, join(dirname(source), newName), true)
+      })
       return target
     })
   )
@@ -359,45 +424,26 @@ export function registerFilesIpc(): void {
   /** Для конструкторов: записать файл (только имя, без пути, расширение из белого списка) в папку проекта. */
   ipcMain.handle('fs:write-sketch-file', (_e, expectedRoot: unknown, name: unknown, content: unknown, previous: unknown) =>
     guard(async () => {
-      const { root: r, revision } = openedProject()
+      const { root: r, revision, identity } = openedProject()
       if (typeof expectedRoot !== 'string' || norm(expectedRoot) !== norm(r)) throw new UserError('Проект сменился. Файл не записан.')
       if (!isSketchFileName(name)) {
         throw new UserError('Недопустимое имя файла (разрешены .h .hpp .c .cpp .ino .json .html .css .js .txt .md, без пути).')
       }
       if (typeof content !== 'string' || content.length > 8 * 1024 * 1024) throw new UserError('Недопустимое содержимое файла.')
       const p = await inside(join(r, name))
-      const checkProject = (): void => {
-        if (rootRevision !== revision) throw new UserError('Проект сменился. Файл не записан.')
-      }
-      checkProject()
-      if (previous !== undefined) {
-        if (previous !== null && typeof previous !== 'string') throw new UserError('Неизвестная версия файла.')
-        const changed = (): UserError => new UserError(`${name} изменился вне конструктора. Версия на диске не затронута. Экспортируйте черновик и откройте проект заново.`)
-        if (previous === null) {
-          try {
-            await writeFile(p, content, { encoding: 'utf8', flag: 'wx' })
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw changed()
-            throw error
-          }
-          return p
-        }
-        const tmp = join(r, `.avride-${randomUUID()}.tmp`)
-        try {
-          await writeFile(tmp, content, { encoding: 'utf8', flag: 'wx' })
-          const disk = await readFile(p, 'utf8').catch((error: NodeJS.ErrnoException) => {
-            if (error.code === 'ENOENT') throw changed()
-            throw error
-          })
-          if (disk.replace(/^\uFEFF/, '') !== previous) throw changed()
-          checkProject()
-          await rename(tmp, p)
-        } finally {
-          await unlink(tmp).catch(() => {})
-        }
-        return p
-      }
-      await writeFile(p, content, 'utf8')
+      const target = await checkedPath(r, p, identity)
+      const blocks = name.toLowerCase() === BLOCKS_FILE
+      const max = blocks ? BLOCKS_LEGACY_MAX_BYTES : 8 * 1024 * 1024
+      const before = await editableBytes(target, max)
+      const old = before ? decodeUtf8(before) : null
+      const changed = (): UserError => new UserError(`${name} изменился на диске. Сохранение остановлено.`)
+      if (previous !== undefined && previous !== (old?.replace(/^\uFEFF/, '') ?? null)) throw changed()
+      const next = blocks ? editorTextForSave(content, !!old?.startsWith('\uFEFF'), BLOCKS_MAX_BYTES) : old?.startsWith('\uFEFF') ? '\uFEFF' + content : content
+      await writeAtomic(target, next, async () => {
+        if (rootRevision !== revision || target !== await checkedPath(r, p, identity)) throw new UserError('Проект или путь файла сменился.')
+        const current = await editableBytes(target, max)
+        if (before ? !current?.equals(before) : current !== null) throw changed()
+      }, previous === null)
       return p
     })
   )

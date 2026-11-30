@@ -1,7 +1,7 @@
 // Имитатор arm-none-eabi-gdb --interpreter=mi3 для автотестов. Отвечает по протоколу GDB/MI «выполнением» воображаемой программы
 // (строки 8, 9, 10, 12, 13 файла main.c). К устройству не подключается; команда записи во Flash (-target-download) только журналируется
 // в AVRIDE_FAKE_LOG, чтобы тест мог убедиться, что её никто не вызывал без подтверждения.
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 const LOG = process.env.AVRIDE_FAKE_LOG
@@ -12,16 +12,18 @@ note({ args: process.argv.slice(2) })
 const LINES = [8, 9, 10, 12, 13]
 const FUNC = (l) => (l <= 10 ? 'main' : 'delay_ms')
 const ADDR = (l) => 0x08000100 + l * 4
-const frame = (l, level) => `frame={${level !== undefined ? `level="${level}",` : ''}addr="0x${ADDR(l).toString(16).padStart(8, '0')}",func="${FUNC(l)}",args=[],file="main.c",fullname="${SRC}",line="${l}"}`
+const frame = (l, level) => `frame={${level !== undefined ? `level="${level}",` : ''}addr="0x${ADDR(l).toString(16).padStart(8, '0')}",func="${FUNC(l)}",args=[],file="main.c",fullname=${q(SRC)},line="${l}"}`
 let cur = 8
 let running = false
+let executable
 let bpSeq = 1
 const bps = new Map()
 const mem = new Map()
 const out = (s) => process.stdout.write(s + '\n')
 const q = (s) => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'
 
-const stop = (reason, l) => { running = false; cur = l; out(`*stopped,reason="${reason}",${frame(l)},thread-id="1",stopped-threads="all"`) }
+const stopped = (reason, l) => `*stopped,reason="${reason}",${frame(l)},thread-id="1",stopped-threads="all"`
+const stop = (reason, l) => { running = false; cur = l; out(stopped(reason, l)) }
 const nextLine = (l) => LINES[(LINES.indexOf(l) + 1) % LINES.length]
 const bpTable = () => `BreakpointTable={nr_rows="${bps.size}",nr_cols="6",hdr=[],body=[${[...bps.values()].map((b) => 'bkpt=' + b.text).join(',')}]}`
 const regs = ['r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9', 'r10', 'r11', 'r12', 'sp', 'lr', 'pc', 'xPSR']
@@ -29,10 +31,20 @@ const regs = ['r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9', 'r10',
 function handle(tok, cmd) {
   note({ cmd })
   const done = (extra = '') => out(`${tok}^done${extra}`)
-  if (/^-file-symbol-file/.test(cmd) && !process.env.AVRIDE_FAKE_SRC) {
-    // <корень>/build/<конфигурация>/<имя>.elf -> <корень>/src/main.c
-    const elf = /"(.*)"/.exec(cmd)?.[1]
-    if (elf) SRC = elf.split(String.fromCharCode(92)).join('/').split('/').slice(0, -3).concat('src', 'main.c').join('/')
+  if (/^-file-exec-and-symbols/.test(cmd)) {
+    const elf = /^-file-exec-and-symbols "(.+)"$/.exec(cmd)?.[1]
+    try {
+      if (!elf || !existsSync(elf)) throw new Error('Исполняемый ELF не найден')
+      if (!process.env.AVRIDE_FAKE_SRC) {
+        const source = /^source=(.+)$/.exec(readFileSync(elf, 'utf8'))?.[1]
+        if (!source) throw new Error('Нет пути к исходнику')
+        SRC = source.replace(/\\/g, '/')
+      }
+      executable = elf
+      return done()
+    } catch (e) {
+      return out(`${tok}^error,msg=${q('Не удалось открыть ELF: ' + e.message)}`)
+    }
   }
   if (/^-gdb-set|^-file-symbol-file|^-break-condition/.test(cmd)) return done()
   if (/^-target-select/.test(cmd)) return out(`${tok}^connected,addr="0x08000100",func="??",args=[]`)
@@ -41,10 +53,10 @@ function handle(tok, cmd) {
     const line = /--line (\d+)/.exec(cmd)?.[1]
     const cond = /-c "((?:[^"\\]|\\.)*)"/.exec(cmd)?.[1]
     const isMain = /\bmain$/.test(cmd.trim())
-    const l = line ? Number(line) : (/main$/.test(cmd.trim()) ? 8 : 12)
+    const l = line ? Number(line) : (isMain ? 8 : 12)
     const id = bpSeq++
-    const text = `{number="${id}",type="hw breakpoint",disp="${/ -t /.test(cmd) ? 'del' : 'keep'}",enabled="y",addr="0x${ADDR(l).toString(16).padStart(8, '0')}",func="${FUNC(l)}",file="main.c",fullname="${SRC}",line="${l}"${cond ? `,cond="${cond}"` : ''},times="0"}`
-    bps.set(id, { id, line: l, temp: / -t /.test(cmd), isMain, text })
+    const text = `{number="${id}",type="hw breakpoint",disp="${/ -t /.test(cmd) ? 'del' : 'keep'}",enabled="y",addr="0x${ADDR(l).toString(16).padStart(8, '0')}",func="${FUNC(l)}",file="main.c",fullname=${q(SRC)},line="${l}"${cond ? `,cond="${cond}"` : ''},times="0"}`
+    bps.set(id, { id, line: l, temp: / -t /.test(cmd), text })
     return done(`,bkpt=${text}`)
   }
   if (/^-break-delete/.test(cmd)) { bps.delete(Number(cmd.split(' ')[1])); return done() }
@@ -64,13 +76,13 @@ function handle(tok, cmd) {
     return
   }
   if (/^-exec-(next|step|finish)/.test(cmd)) {
-    running = true
-    out(`${tok}^running`); out('*running,thread-id="all"')
-    setTimeout(() => stop('end-stepping-range', nextLine(cur)), 80)
+    running = false
+    cur = nextLine(cur)
+    out(`${tok}^running\n*running,thread-id="all"\n${stopped('end-stepping-range', cur)}`)
     return
   }
   if (/^-exec-interrupt/.test(cmd)) { done(); if (running) setTimeout(() => stop('signal-received', cur), 40); return }
-  if (/^-stack-list-frames/.test(cmd)) return done(`,stack=[${frame(cur, 0)},frame={level="1",addr="0x08000220",func="main",file="main.c",fullname="${SRC}",line="10"}]`)
+  if (/^-stack-list-frames/.test(cmd)) return done(`,stack=[${frame(cur, 0)},frame={level="1",addr="0x08000220",func="main",file="main.c",fullname=${q(SRC)},line="10"}]`)
   if (/^-stack-select-frame/.test(cmd)) return done()
   if (/^-stack-list-variables/.test(cmd)) return done(`,variables=[{name="counter",type="uint32_t",value="${cur * 3}"}]`)
   if (/^-data-evaluate-expression/.test(cmd)) {
@@ -84,6 +96,8 @@ function handle(tok, cmd) {
   if (/^-data-read-memory-bytes/.test(cmd)) {
     const [, a, n] = cmd.split(' ')
     const addr = Number(a); const len = Number(n)
+    if (addr === 0xe0042000 && len === 4) return done(`,memory=[{contents="10640320"}]`)
+    if (addr === 0x1ffff7e0 && len === 2) return done(`,memory=[{contents="4000"}]`)
     const bytes = Array.from({ length: len }, (_, i) => (mem.get(addr + i) ?? ((addr + i) & 0xff)).toString(16).padStart(2, '0')).join('')
     return done(`,memory=[{begin="${a}",offset="0x00000000",end="0x${(addr + len).toString(16)}",contents="${bytes}"}]`)
   }
@@ -96,7 +110,9 @@ function handle(tok, cmd) {
     const rows = Array.from({ length: 6 }, (_, i) => `{address="0x${(ADDR(cur) + i * 2).toString(16).padStart(8, '0')}",func-name="${FUNC(cur)}",offset="${i * 2}",inst="${['push\t{r7, lr}', 'sub\tsp, #8', 'add\tr7, sp, #0', 'movs\tr0, #1', 'bl\t0x8000200 <delay_ms>', 'nop'][i]}"}`)
     return done(`,asm_insns=[${rows.join(',')}]`)
   }
-  if (/^-target-download/.test(cmd)) { note({ WROTE_FLASH: true }); out('~"Loading section .text (имитация)\\n"'); return done() }
+  if (/^-target-download/.test(cmd)) {
+    if (!executable) return out(`${tok}^error,msg=${q('Сначала выберите исполняемый ELF')}`)
+    note({ WROTE_FLASH: true }); out('~"Loading section .text (имитация)\\n"'); return done() }
   if (/^-gdb-exit/.test(cmd)) { out(`${tok}^exit`); process.exit(0) }
   out(`${tok}^error,msg="Undefined MI command: ${cmd.split(' ')[0]}"`)
 }
