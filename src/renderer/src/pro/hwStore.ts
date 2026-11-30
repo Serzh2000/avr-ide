@@ -7,7 +7,7 @@ import type { Breakpoint, DebugEvent, DebugVar, DisasmLine, Probe, StackFrame } 
 import type { FlashOutcome, SvdInfo, SvdPeripheralBrief, ToolsStatus } from '../../../main/pro/hardware'
 import type { InstallPlan } from '../../../main/pro/tools/openocdInstall'
 import type { ItmStats } from '../../../shared/pro/itm'
-import { programmerLabel } from '../../../shared/pro/programmers'
+import { canFlashWithProbe, programmerLabel } from '../../../shared/pro/programmers'
 import type { ProgrammerKind } from '../../../shared/pro/programmers'
 import { decodeRegister, registerBytes } from '../../../main/pro/debug/svd'
 import type { SvdPeripheral } from '../../../main/pro/debug/svd'
@@ -176,8 +176,10 @@ export const useHw = create<HwState>((set, get) => ({
     if (get().swo.status !== 'off') { notify('Идёт приём SWO: остановите его перед прошивкой (программатор занят).', 'error'); return }
     if (!tools) await get().refreshTools()
     if (!get().tools?.openocd) { openBottom('hw'); return }
+    const probes = get().probes
+    const probe = probes.find((p) => p.kind === kind && p.id === target.id && p.serial === target.serial)
     if (useProject.getState().projectRevision !== revision || get().kind !== kind || get().flash.status === 'running' ||
-        !target.serial || !get().probes.some((p) => p.kind === kind && p.id === target.id && p.serial === target.serial)) return
+        !probe || !canFlashWithProbe(probe, probes)) return
     set({ flash: { status: 'running', label: 'Подключение к плате', fraction: 0.03 } })
     log(`--- Прошивка через ${programmerLabel(get().kind)} ---`)
     const r = await api().flash({ config, probeId: target.id, verify: prefs.verify, reset: prefs.reset, speedKhz: prefs.speedKhz, resetMode: prefs.resetMode })

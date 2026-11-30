@@ -278,7 +278,7 @@ async function debugCmd(cmd: unknown, a: Record<string, unknown>): Promise<unkno
       const code = Buffer.from(await s.readMemory(chip.idAddress, 4))
       const size = Buffer.from(await s.readMemory(chip.sizeAddress, 2))
       if (code.length !== 4 || size.length !== 2 || (code.readUInt32LE() & 0xfff) !== chip.devId ||
-          size.readUInt16LE() !== chip.flashKB || need() !== s || s.state() !== 'stopped') {
+          !chip.programFlashKB.includes(size.readUInt16LE()) || need() !== s || s.state() !== 'stopped') {
         throw new UserError('Подключён другой контроллер или его не удалось проверить. Запись Flash остановлена.')
       }
       await s.loadProgram()

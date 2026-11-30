@@ -89,7 +89,7 @@ export function parsePnp(json: string): Probe[] {
       else if (kind === 'jlink') name = 'J-Link'
       else { const k = CMSIS_DAP_IDS[usbId]; name = k ? `${k} (CMSIS-DAP)` : 'CMSIS-DAP' }
       return {
-        id: serial ?? `${kind}-${vid}${pid}-${i}`, kind, name, serial, usbId,
+        id: serial ?? parent?.PNPDeviceID?.toUpperCase() ?? `${kind}-${vid}${pid}-${i}`, kind, name, serial, usbId,
         driver: parent ? driverOf(kind, parent, kids) : 'unknown',
         ...(vcp !== undefined ? { vcp } : {})
       }
@@ -101,7 +101,7 @@ export function parsePnp(json: string): Probe[] {
 }
 
 const FILTER = [VID.st, VID.segger, VID.arm, VID.rpi].map((v) => `PNPDeviceID LIKE 'USB\\\\VID_${v}%'`).concat("Name LIKE '%CMSIS-DAP%'").join(' OR ')
-const PS_CMD = `Get-CimInstance Win32_PnPEntity -Filter "${FILTER}" | Select-Object PNPDeviceID,Name,Status,ConfigManagerErrorCode,Service | ConvertTo-Json -Compress`
+const PS_CMD = `Get-CimInstance Win32_PnPEntity -Filter "Present = TRUE AND (${FILTER})" | Select-Object PNPDeviceID,Name,Status,ConfigManagerErrorCode,Service | ConvertTo-Json -Compress`
 
 /** Живое перечисление (Windows). Ничего не пишет и не открывает устройства. Подмена для тестов: AVRIDE_PRO_PROBES (JSON-массив Probe). */
 export function listUsbProbes(): Promise<Probe[]> {

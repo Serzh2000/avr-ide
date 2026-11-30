@@ -19,6 +19,8 @@ export interface OpenOcdBase {
   programmer?: ProgrammerKind
   /** Серийный номер программатора (если подключено несколько) */
   serial?: string
+  /** Ограничить поиск VID/PID ST-Link V2 при записи через единственный адаптер без номера. */
+  stlinkV2Only?: boolean
   /** Скорость SWD, кГц */
   speedKhz?: number
   resetMode?: ResetMode
@@ -58,6 +60,7 @@ export function baseArgs(o: OpenOcdBase): string[] {
     if (!/^[0-9A-Za-z_-]{1,64}$/.test(o.serial)) throw new Error('Недопустимый серийный номер программатора.')
     a.push('-c', `adapter serial ${o.serial}`)
   }
+  if (o.stlinkV2Only) a.push('-c', 'hla vid_pid 0x0483 0x3748')
   a.push('-f', o.target.replace(/\\/g, '/'))
   const speed = o.speedKhz ?? DEFAULT_SPEED_KHZ
   if (!Number.isInteger(speed) || speed < 1 || speed > 24000) throw new Error('Скорость SWD должна быть от 1 до 24000 кГц.')
@@ -93,7 +96,7 @@ export function programArgs(o: ProgramOptions): string[] {
   }
   const cmd = `program ${tclPath(o.file)}${addr}${o.verify === false ? '' : ' verify'}${o.reset === false ? '' : ' reset'} exit`
   const ports = ['-c', 'tcl_port disabled', '-c', 'telnet_port disabled', '-c', 'gdb_port disabled']
-  return [...baseArgs(o), ...(o.chipIdentity ? ports : []), '-c', o.chipIdentity ? ['init', 'reset halt', chipCheck(o.chipIdentity), cmd].join('\n') : cmd]
+  return [...baseArgs(o), ...(o.chipIdentity ? ports : []), '-c', o.chipIdentity ? ['init', 'reset halt', chipCheck(o.chipIdentity, o.chipIdentity.programFlashKB), cmd].join('\n') : cmd]
 }
 
 /** Стираем все банки внутренней Flash текущей цели в одном сеансе OpenOCD. */
@@ -156,7 +159,7 @@ export function swoArgs(o: OpenOcdBase, s: SwoOptions): string[] {
   ]
 }
 
-export interface ChipIdentity { idAddress: number; sizeAddress: number; devId: number; flashKB: number }
+export interface ChipIdentity { idAddress: number; sizeAddress: number; devId: number; flashKB: number; programFlashKB: number[] }
 export const CHIP_MATCH = 'AVRIDE_CHIP_MATCH'
 
 // Адреса регистров DBGMCU и FLASHSIZE из драйверов внутренней Flash OpenOCD.
@@ -174,19 +177,27 @@ const chipRegisters: Record<string, readonly [number, number]> = {
 
 export function chipIdentityFor(project: ProProject): ChipIdentity {
   const name = project.target.chip.toLowerCase()
-  const chip = listChips().find((c) => c.name.toLowerCase() === name || c.id === name)
+  const chip = getChip(name) ?? getChip(name.replace(/[a-z]\d(?:tr)?$/, ''))
   const registers = chip && chipRegisters[chip.family]
   if (!chip || !registers || !/^DIE[0-9a-f]{3}$/i.test(chip.dieId)) {
     throw new Error('IDE не умеет проверить этот контроллер. Запись Flash остановлена.')
   }
-  return { idAddress: registers[0], sizeAddress: registers[1], devId: parseInt(chip.dieId.slice(3), 16), flashKB: chip.flashKB }
+  const flashBase = Math.min(...chip.regions.filter((r) => r[3] === 'flash').map((r) => r[1]))
+  const flash = project.target.memory.flash
+  const flashStart = Number(flash.origin)
+  const requiredKB = Math.max(chip.flashKB, Math.ceil((flashStart + flash.size - flashBase) / 1024))
+  const programFlashKB = [...new Set(listChips().filter((c) => flashStart >= flashBase && c.family === chip.family && c.line === chip.line &&
+    c.dieId === chip.dieId && c.files.define === chip.files.define && c.ramKB >= chip.ramKB && c.flashKB >= requiredKB).map((c) => c.flashKB))]
+  return { idAddress: registers[0], sizeAddress: registers[1], devId: parseInt(chip.dieId.slice(3), 16), flashKB: chip.flashKB, programFlashKB }
 }
 
-function chipCheck(chip: ChipIdentity): string {
+function chipCheck(chip: ChipIdentity, flashSizes = [chip.flashKB]): string {
+  const invalidSize = flashSizes.map((kb) => `$avride_size != ${kb}`).join(' && ') || '1'
   return [
     `set avride_id [lindex [read_memory 0x${chip.idAddress.toString(16)} 32 1] 0]`,
     `set avride_size [lindex [read_memory 0x${chip.sizeAddress.toString(16)} 16 1] 0]`,
-    `if {($avride_id & 0xfff) != 0x${chip.devId.toString(16)} || $avride_size != ${chip.flashKB}} { error AVRIDE_WRONG_CHIP }`,
+    'echo [format "AVRIDE_CHIP_FOUND %03x %d" [expr {$avride_id & 0xfff}] $avride_size]',
+    `if {($avride_id & 0xfff) != 0x${chip.devId.toString(16)} || (${invalidSize})} { error AVRIDE_WRONG_CHIP }`,
     `echo ${CHIP_MATCH}`
   ].join('\n')
 }

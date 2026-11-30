@@ -17,7 +17,7 @@ const TAGS = {
 }
 const CORE_TAGS = { 'cortex-m0': 'v5.6.0_cm0', 'cortex-m0plus': 'v5.6.0_cm0', 'cortex-m3': 'v5.6.0_cm3', 'cortex-m4': 'v5.6.0_cm4', 'cortex-m7': 'v5.6.0_cm7', 'cortex-m33': 'v5.6.0_cm33' }
 const CORE_FILES = {
-  'cortex-m0': ['core_cm0.h'], 'cortex-m0plus': ['core_cm0plus.h'], 'cortex-m3': ['core_cm3.h', 'mpu_armv7.h'],
+  'cortex-m0': ['core_cm0.h'], 'cortex-m0plus': ['core_cm0plus.h', 'mpu_armv7.h'], 'cortex-m3': ['core_cm3.h', 'mpu_armv7.h'],
   'cortex-m4': ['core_cm4.h', 'mpu_armv7.h'], 'cortex-m7': ['core_cm7.h', 'mpu_armv7.h'], 'cortex-m33': ['core_cm33.h', 'mpu_armv8.h', 'tz_context.h']
 }
 const CORE_COMMON = ['cmsis_compiler.h', 'cmsis_gcc.h', 'cmsis_version.h']

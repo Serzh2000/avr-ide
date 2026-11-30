@@ -5,7 +5,10 @@
 | `build-core-packs.mjs` | собирает «пакеты ядер» для установки без интернета (`npm run build:cores`) |
 | `check-cores-bundle.mjs` | перед `npm run dist` проверяет, что пакеты для установщика собраны (запускается само, `predist`) |
 | `compile-check.mts` | компилирует шаблоны через arduino-cli (`npm run check:compile`) |
+| `blocks-compile-check.mts` | компилирует скетчи из образцов Blockly через arduino-cli (`npm run check:blocks`) |
 | `e2e/` | сквозные тесты интерфейса, см. `e2e/README.md` |
+
+`npm run check:blocks` проверяет все образцы на Arduino Uno, ESP32, NodeMCU ESP8266 и Raspberry Pi Pico. Установите ядра этих плат и библиотеки `Servo` (для AVR), `ESP32Servo`, `DHT sensor library` и `Adafruit Unified Sensor`. Варианты плат и один образец можно выбрать явно, например `npm run check:blocks -- --boards esp32c3,esp32s3,picow,pico2w --only servo`.
 
 ## Ядра в комплекте: порядок сборки
 

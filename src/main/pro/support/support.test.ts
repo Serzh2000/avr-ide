@@ -28,6 +28,7 @@ test('манифест: для каждого чипа базы есть заг�
     assert.ok(dests.some((d) => d.endsWith('/Include/' + c.files.header)), c.id + ' header')
     assert.ok(dests.includes('startup/' + c.files.startup))
     assert.ok(dests.some((d) => /^drivers\/CMSIS\/Include\/core_cm\d+(plus)?\.h$/.test(d)), c.id + ' core')
+    if (c.core === 'Cortex-M0+') assert.ok(dests.includes('drivers/CMSIS/Include/mpu_armv7.h'), c.id + ' MPU')
     for (const j of plan!.jobs) {
       assert.match(j.sha1, /^[0-9a-f]{40}$/)
       assert.match(j.url, /^https:\/\/raw\.githubusercontent\.com\/STMicroelectronics\/[\w-]+\/[0-9a-f]{40}\//, j.url)
@@ -41,7 +42,7 @@ test('проект → запись базы чипов', () => {
   const p = defaultProject('X', presetByChip('STM32F411RET6')!)
   assert.equal(chipRecordForProject(p)?.id, 'stm32f411re')
   p.target.chip = 'STM32F411RCT6'
-  assert.equal(chipRecordForProject(p)?.files.startup, 'startup_stm32f411xe.s', 'по имени startup-файла (общий у F411CE и F411RE)')
+  assert.equal(chipRecordForProject(p)?.id, 'stm32f411rc', 'вариант с 256 КБ распознаётся по маркировке')
   p.target.chip = 'STM32XX'
   p.startupFile = 'startup/mine.s'
   assert.equal(chipRecordForProject(p), undefined)

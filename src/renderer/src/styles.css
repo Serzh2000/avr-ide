@@ -54,6 +54,17 @@
   --row-h: 24px;
   --bar-h: 36px;
   --ease: 0.15s ease;
+  /* Переменные наследуются и внутри Shadow DOM контекстного меню Monaco. */
+  --vscode-menu-background: var(--bg-raised);
+  --vscode-menu-foreground: var(--fg);
+  --vscode-menu-border: var(--border-strong);
+  --vscode-menu-selectionBorder: var(--focus);
+  --vscode-menu-separatorBackground: var(--border-strong);
+  --vscode-list-hoverBackground: var(--bg-selected);
+  --vscode-list-hoverForeground: var(--fg-strong);
+  --vscode-cornerRadius-large: var(--r-3);
+  --vscode-shadow-lg: var(--shadow);
+  --vscode-strokeThickness: 1px;
   color-scheme: dark;
 }
 

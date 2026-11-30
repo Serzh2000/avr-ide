@@ -9,8 +9,8 @@ import { UserError, beginOpenProject, guard, needRoot, openedProject, openRoot, 
 import type { CliResult } from '../cli/types'
 import type { ProjectContext, ProviderStatus } from './interfaces'
 import { presetByChip } from './project/presets'
-import { MAIN_FILE, scaffoldFiles, templateSupported } from './project/scaffold'
-import type { ProTemplate } from './project/scaffold'
+import { MAIN_FILE, blinkOptionsError, scaffoldFiles, templateUnavailableReason } from './project/scaffold'
+import type { BlinkOptions } from './project/scaffold'
 import { parseProjectText } from './project/serialize'
 import { PROJECT_FILE } from './project/types'
 import type { Issue, ProProject } from './project/types'
@@ -92,7 +92,7 @@ export function registerProIpc(): void {
   ipcMain.handle('pro:read-project', () => guard(async () => readProject(needRoot())))
 
   /** Мастер создаёт проект и возвращает сведения об открытой папке. */
-  ipcMain.handle('pro:create', (_e, name: unknown, parent: unknown, chip: unknown, template: unknown) =>
+  ipcMain.handle('pro:create', (_e, name: unknown, parent: unknown, chip: unknown, template: unknown, blink: unknown) =>
     guard(async () => {
       const request = beginOpenProject()
       if (typeof name !== 'string') throw new UserError('Введите имя проекта.')
@@ -101,13 +101,14 @@ export function registerProIpc(): void {
       const preset = typeof chip === 'string' ? presetByChip(chip) : undefined
       if (!preset) throw new UserError('Выберите кристалл или плату из списка.')
       if (template !== 'empty' && template !== 'blink' && template !== 'swo') throw new UserError('Недопустимый шаблон.')
-      if (!templateSupported(template, preset)) throw new UserError('Шаблон «printf через SWO» не подходит для этого кристалла: у ядра Cortex-M0/M0+ нет блока ITM.')
+      const unavailable = templateUnavailableReason(template, preset) ?? (template === 'blink' ? blinkOptionsError(preset, blink) : null)
+      if (unavailable) throw new UserError(unavailable)
+      const files = scaffoldFiles(name, preset, template, blink as BlinkOptions | undefined)
       const base = parentAllowed(parent)
       const dir = join(base, name)
       await mkdir(base, { recursive: true })
       if (await exists(dir)) throw new UserError(`Папка «${name}» уже существует в «${base}». Выберите другое имя.`)
       await mkdir(dir)
-      const files = scaffoldFiles(name, preset, template as ProTemplate)
       for (const [rel, text] of Object.entries(files)) {
         const abs = join(dir, ...rel.split('/'))
         await mkdir(dirname(abs), { recursive: true })

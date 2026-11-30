@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { KIND_TEXTS, PROGRAMMERS, PROGRAMMER_KINDS, programmerLabel } from '../../../shared/pro/programmers'
+import { canFlashWithProbe, isUnnumberedStLinkV2, KIND_TEXTS, PROGRAMMERS, PROGRAMMER_KINDS, programmerLabel } from '../../../shared/pro/programmers'
 import type { ProgrammerKind } from '../../../shared/pro/programmers'
+import type { Probe } from '../../../main/pro/interfaces'
 import { useBuild } from '../build/useBuild'
 import { Icon } from '../shell/icons'
 import { Button, Dialog, Select, Switch } from '../shell/kit'
@@ -16,7 +17,7 @@ type Step = 0 | 1 | 2
 
 function FlashTask(): ReactNode {
   const [step, setStep] = useState<Step>(() => useHw.getState().flash.status === 'running' ? 2 : 0)
-  const [target, setTarget] = useState<{ id: string; serial: string } | null>(null)
+  const [target, setTarget] = useState<Pick<Probe, 'id' | 'serial'> | null>(null)
   const stage = useRef<HTMLElement>(null)
   const [artifact, setArtifact] = useState<{ config: string; elf: string | null; error?: string } | null>(null)
   const config = useProStore((s) => s.config)
@@ -51,17 +52,17 @@ function FlashTask(): ReactNode {
   const others = probes.filter((p) => p.kind !== kind)
   const probe = step === 2 ? mine.find((p) => p.id === target?.id && p.serial === target.serial)
     : mine.find((p) => p.id === prefs.probeId) ?? mine[0]
-  const readyProbe = !!probe?.serial && probe.driver !== 'missing'
+  const readyProbe = !!probe && canFlashWithProbe(probe, mine)
   const elf = artifact?.config === config ? artifact.elf : null
   const locked = installing || running
   const canWrite = !!project && readyProbe && !!tools?.openocd && !!elf && !occupied && !building
-  const canErase = !!project && readyProbe && !!probe.serial && !!tools?.openocd && !occupied && !building
+  const canErase = !!project && readyProbe && !!probe?.serial && !!tools?.openocd && !occupied && !building
 
   const write = (): void => { if (canWrite && !locked && target) void flashNow(config, target) }
   const erase = (): void => { if (canErase && !locked && probe?.id === prefs.probeId) void eraseAll(config, project?.target.chip) }
   const forward = (): void => {
     if (step === 0) setStep(1)
-    else if (probe?.serial) { setTarget({ id: probe.id, serial: probe.serial }); setStep(2) }
+    else if (probe && readyProbe) { setTarget({ id: probe.id, serial: probe.serial }); setStep(2) }
   }
   useEffect(() => {
     if (step === 2 && target && !probe && !running) setStep(1)
@@ -90,7 +91,7 @@ function FlashTask(): ReactNode {
 
   return (
     <div className="modal-backdrop" onKeyDown={(e) => e.stopPropagation()} onMouseDown={(e) => { if (e.target === e.currentTarget && !locked) close() }}>
-      <Dialog title="Мастер прошивки" icon="plug" className="flash-wizard" testid="hw-panel" onClose={close} closeDisabled={locked}
+      <Dialog title="Мастер прошивки STM32" icon="plug" className="flash-wizard" testid="hw-panel" onClose={close} closeDisabled={locked}
         footerStart={<Button disabled={locked} onClick={close}>Закрыть</Button>}
         footer={<>
           {current > 0 && !running && <Button data-testid="hw-back" disabled={locked} onClick={back}>Назад</Button>}
@@ -144,6 +145,11 @@ function FlashTask(): ReactNode {
 
           {probesLoaded && !mine.length && <p className="dim">{KIND_TEXTS[kind].noProbeHint}</p>}
           {probe?.driver === 'missing' && <ErrorCard e={{ kind: 'no-driver', title: KIND_TEXTS[kind].noDriverTitle, hint: KIND_TEXTS[kind].noDriverHint }} />}
+          {probe && probe.driver !== 'missing' && !readyProbe && <p className="hw-note" role="status">
+            {isUnnumberedStLinkV2(probe) ? 'Отключите остальные ST-Link или выберите программатор с уникальным серийным номером.'
+              : probe.serial ? 'У нескольких программаторов одинаковый серийный номер. Оставьте подключённым один.'
+                : 'Для этого программатора нужен уникальный серийный номер.'}
+          </p>}
           <details className="flash-settings">
             <summary>Параметры подключения и записи</summary>
           <div className="hw-opts">

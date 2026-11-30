@@ -1,7 +1,7 @@
 // Список плат для мастера «Новый проект» (Pro-режим). Данные кристалла (память, макрос устройства, startup, файл OpenOCD, ядро, FPU) берутся из базы чипов
 // (src/shared/pro/chipdb.ts), если кристалл в ней есть; значения в записях ниже — запасные (для кристаллов вне базы, например L432KC).
 // Светодиоды плат — из заголовков вариантов ядра STM32duino (src/shared/pro/boardFacts.ts).
-import { getChip } from '../../../shared/pro/chipdb'
+import { getChip, listChips } from '../../../shared/pro/chipdb'
 import type { ChipRecord } from '../../../shared/pro/chipdb'
 import { defaultFpu } from '../build/flags'
 import { SCHEMA_VERSION } from './types'
@@ -31,9 +31,7 @@ export interface ProPreset {
   /** Целевой файл OpenOCD */
   openocdTarget: string
   /** Светодиод платы для шаблона «Мигание»: порт, номер, уровень включения */
-  led: { port: 'A' | 'B' | 'C'; pin: number; on: LedLevel; name: string }
-  /** Серия для генерации кода регистров */
-  series: 'F1' | 'F3' | 'F4' | 'G4' | 'L1' | 'L4'
+  led?: { port: 'A' | 'B' | 'C' | 'D'; pin: number; on: LedLevel; name: string }
   /** Начало Flash и основной RAM, если не стандартные 0x08000000 / 0x20000000 (из базы чипов) */
   flashOrigin?: string
   ramOrigin?: string
@@ -43,19 +41,19 @@ const K = 1024
 
 const BASE_PRESETS: ProPreset[] = [
   { boardId: 'bluepill', board: 'Blue Pill', chip: 'STM32F103C8T6', family: 'STM32F1', header: 'stm32f1xx.h', deviceDefine: 'STM32F103xB', startup: 'startup_stm32f103xb.s',
-    core: 'cortex-m3', hseHz: 8_000_000, sysclkHz: 72_000_000, flashBytes: 64 * K, ramBytes: 20 * K, openocdTarget: 'target/stm32f1x.cfg', led: { port: 'C', pin: 13, on: 'low', name: 'PC13' }, series: 'F1' },
+    core: 'cortex-m3', hseHz: 8_000_000, sysclkHz: 72_000_000, flashBytes: 64 * K, ramBytes: 20 * K, openocdTarget: 'target/stm32f1x.cfg', led: { port: 'C', pin: 13, on: 'low', name: 'PC13' } },
   { boardId: 'blackpill-f411', board: 'Black Pill', chip: 'STM32F411CEU6', family: 'STM32F4', header: 'stm32f4xx.h', deviceDefine: 'STM32F411xE', startup: 'startup_stm32f411xe.s',
-    core: 'cortex-m4', fpu: 'fpv4-sp-d16', floatAbi: 'hard', hseHz: 25_000_000, sysclkHz: 100_000_000, flashBytes: 512 * K, ramBytes: 128 * K, openocdTarget: 'target/stm32f4x.cfg', led: { port: 'C', pin: 13, on: 'low', name: 'PC13' }, series: 'F4' },
+    core: 'cortex-m4', fpu: 'fpv4-sp-d16', floatAbi: 'hard', hseHz: 25_000_000, sysclkHz: 100_000_000, flashBytes: 512 * K, ramBytes: 128 * K, openocdTarget: 'target/stm32f4x.cfg', led: { port: 'C', pin: 13, on: 'low', name: 'PC13' } },
   { boardId: 'nucleo-f401re', board: 'NUCLEO-F401RE', chip: 'STM32F401RET6', family: 'STM32F4', header: 'stm32f4xx.h', deviceDefine: 'STM32F401xE', startup: 'startup_stm32f401xe.s',
-    core: 'cortex-m4', fpu: 'fpv4-sp-d16', floatAbi: 'hard', hseHz: 8_000_000, sysclkHz: 84_000_000, flashBytes: 512 * K, ramBytes: 96 * K, openocdTarget: 'target/stm32f4x.cfg', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' }, series: 'F4' },
+    core: 'cortex-m4', fpu: 'fpv4-sp-d16', floatAbi: 'hard', hseHz: 8_000_000, sysclkHz: 84_000_000, flashBytes: 512 * K, ramBytes: 96 * K, openocdTarget: 'target/stm32f4x.cfg', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' } },
   { boardId: 'nucleo-f411re', board: 'NUCLEO-F411RE', chip: 'STM32F411RET6', family: 'STM32F4', header: 'stm32f4xx.h', deviceDefine: 'STM32F411xE', startup: 'startup_stm32f411xe.s',
-    core: 'cortex-m4', fpu: 'fpv4-sp-d16', floatAbi: 'hard', hseHz: 8_000_000, sysclkHz: 100_000_000, flashBytes: 512 * K, ramBytes: 128 * K, openocdTarget: 'target/stm32f4x.cfg', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' }, series: 'F4' },
+    core: 'cortex-m4', fpu: 'fpv4-sp-d16', floatAbi: 'hard', hseHz: 8_000_000, sysclkHz: 100_000_000, flashBytes: 512 * K, ramBytes: 128 * K, openocdTarget: 'target/stm32f4x.cfg', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' } },
   { boardId: 'nucleo-f446re', board: 'NUCLEO-F446RE', chip: 'STM32F446RET6', family: 'STM32F4', header: 'stm32f4xx.h', deviceDefine: 'STM32F446xx', startup: 'startup_stm32f446xx.s',
-    core: 'cortex-m4', fpu: 'fpv4-sp-d16', floatAbi: 'hard', hseHz: 8_000_000, sysclkHz: 180_000_000, flashBytes: 512 * K, ramBytes: 128 * K, openocdTarget: 'target/stm32f4x.cfg', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' }, series: 'F4' },
+    core: 'cortex-m4', fpu: 'fpv4-sp-d16', floatAbi: 'hard', hseHz: 8_000_000, sysclkHz: 180_000_000, flashBytes: 512 * K, ramBytes: 128 * K, openocdTarget: 'target/stm32f4x.cfg', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' } },
   { boardId: 'nucleo-f103rb', board: 'NUCLEO-F103RB', chip: 'STM32F103RBT6', family: 'STM32F1', header: 'stm32f1xx.h', deviceDefine: 'STM32F103xB', startup: 'startup_stm32f103xb.s',
-    core: 'cortex-m3', hseHz: 8_000_000, sysclkHz: 72_000_000, flashBytes: 128 * K, ramBytes: 20 * K, openocdTarget: 'target/stm32f1x.cfg', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' }, series: 'F1' },
+    core: 'cortex-m3', hseHz: 8_000_000, sysclkHz: 72_000_000, flashBytes: 128 * K, ramBytes: 20 * K, openocdTarget: 'target/stm32f1x.cfg', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' } },
   { boardId: 'nucleo-l432kc', board: 'NUCLEO-L432KC', chip: 'STM32L432KCU6', family: 'STM32L4', header: 'stm32l4xx.h', deviceDefine: 'STM32L432xx', startup: 'startup_stm32l432xx.s',
-    core: 'cortex-m4', fpu: 'fpv4-sp-d16', floatAbi: 'hard', sysclkHz: 80_000_000, flashBytes: 256 * K, ramBytes: 48 * K, extraRam: [{ name: 'SRAM2', origin: '0x10000000', size: 16 * K }], openocdTarget: 'target/stm32l4x.cfg', led: { port: 'B', pin: 3, on: 'high', name: 'PB3 (LD3)' }, series: 'L4' }
+    core: 'cortex-m4', fpu: 'fpv4-sp-d16', floatAbi: 'hard', sysclkHz: 80_000_000, flashBytes: 256 * K, ramBytes: 48 * K, extraRam: [{ name: 'SRAM2', origin: '0x10000000', size: 16 * K }], openocdTarget: 'target/stm32l4x.cfg', led: { port: 'B', pin: 3, on: 'high', name: 'PB3 (LD3)' } }
 ]
 
 const num = (n: number): string => '0x' + n.toString(16).toUpperCase().padStart(8, '0')
@@ -79,17 +77,23 @@ export function memoryFromChip(c: ChipRecord): ProProject['target']['memory'] {
   const ram = mergeContiguous(c.regions.filter((r) => r[3] === 'ram').map(([name, origin, size]) => ({ name, origin, size })))
   const mainFlash = flash.find((r) => r.origin === 0x08000000) ?? flash[0]
   const mainRam = [...ram].sort((a, b) => b.size - a.size)[0]
-  const extra = ram.filter((r) => r !== mainRam).map((r) => ({ name: r.name, origin: num(r.origin), size: r.size }))
+  const extra = ram.filter((r) => r !== mainRam).map((r) => ({
+    name: r.name.replace(/[^a-z0-9]+/gi, '_').replace(/_$/, ''),
+    origin: num(r.origin), size: r.size
+  }))
   return { flash: { origin: num(mainFlash.origin), size: mainFlash.size }, ram: { origin: num(mainRam.origin), size: mainRam.size }, ...(extra.length ? { extra } : {}) }
 }
 
-/** Запись для кристалла из базы: данные берутся оттуда, а остальное (плата, светодиод) — из описания. */
-function applyChip(p: ProPreset, c: ChipRecord): ProPreset {
+type BoardPreset = Pick<ProPreset, 'boardId' | 'board' | 'chip' | 'led' | 'hseHz' | 'sysclkHz'>
+
+/** Запись для кристалла из базы с опциональными параметрами конкретной платы. */
+function applyChip(c: ChipRecord, board?: BoardPreset): ProPreset {
   const mem = memoryFromChip(c)
   const core = coreOfDb(c.core)
   const fpu = c.fpu ? defaultFpu(core) : undefined
   return {
-    ...p, family: c.family, header: c.files.header.replace(/^(stm32[a-z]\d).*/, '$1xx.h'), deviceDefine: c.files.define, startup: c.files.startup,
+    ...(board ?? { boardId: c.id, board: c.packages[0].name, chip: c.name, sysclkHz: c.maxMHz * 1_000_000 }),
+    family: c.family, header: c.files.header.replace(/^(stm32[a-z]\d).*/, '$1xx.h'), deviceDefine: c.files.define, startup: c.files.startup,
     core, fpu, floatAbi: fpu ? 'hard' : undefined, flashBytes: mem.flash.size, ramBytes: mem.ram.size, extraRam: mem.extra,
     flashOrigin: mem.flash.origin, ramOrigin: mem.ram.origin, openocdTarget: 'target/' + c.files.openocd
   }
@@ -97,25 +101,30 @@ function applyChip(p: ProPreset, c: ChipRecord): ProPreset {
 
 const dbChip = (name: string): ChipRecord | undefined => getChip(name.toLowerCase().replace(/[a-z]\d$/, ''))
 
-/** Новые платы на кристаллах базы. Светодиоды: variant_*.h ядра STM32duino (G474RE, L476RG, F303RE, L152RE — LED_GREEN = PA5; G431KB — PB8). */
-const DB_BOARDS: Pick<ProPreset, 'boardId' | 'board' | 'chip' | 'led' | 'series'>[] = [
-  { boardId: 'nucleo-g474re', board: 'NUCLEO-G474RE', chip: 'STM32G474RET6', series: 'G4', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' } },
-  { boardId: 'nucleo-l476rg', board: 'NUCLEO-L476RG', chip: 'STM32L476RGT6', series: 'L4', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' } },
-  { boardId: 'nucleo-f303re', board: 'NUCLEO-F303RE', chip: 'STM32F303RET6', series: 'F3', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' } },
-  { boardId: 'nucleo-l152re', board: 'NUCLEO-L152RE', chip: 'STM32L152RET6', series: 'L1', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' } },
-  { boardId: 'nucleo-g431kb', board: 'NUCLEO-G431KB', chip: 'STM32G431KBT6', series: 'G4', led: { port: 'B', pin: 8, on: 'high', name: 'PB8 (LD2)' } }
+/** Платы на кристаллах базы. Светодиоды — из заголовков variant_*.h ядра STM32duino. */
+const DB_BOARDS: Omit<BoardPreset, 'sysclkHz'>[] = [
+  { boardId: 'nucleo-g474re', board: 'NUCLEO-G474RE', chip: 'STM32G474RET6', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' } },
+  { boardId: 'nucleo-l476rg', board: 'NUCLEO-L476RG', chip: 'STM32L476RGT6', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' } },
+  { boardId: 'nucleo-f303re', board: 'NUCLEO-F303RE', chip: 'STM32F303RET6', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' } },
+  { boardId: 'nucleo-l152re', board: 'NUCLEO-L152RE', chip: 'STM32L152RET6', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' } },
+  { boardId: 'nucleo-g431kb', board: 'NUCLEO-G431KB', chip: 'STM32G431KBT6', led: { port: 'B', pin: 8, on: 'high', name: 'PB8 (LD2)' } },
+  { boardId: 'discovery-f407vg', board: 'STM32F4DISCOVERY', chip: 'STM32F407VGT6', led: { port: 'D', pin: 12, on: 'high', name: 'PD12 (LD4)' } },
+  { boardId: 'nucleo-l053r8', board: 'NUCLEO-L053R8', chip: 'STM32L053R8T6', led: { port: 'A', pin: 5, on: 'high', name: 'PA5 (LD2)' } }
 ]
 
 const fromDb = (b: (typeof DB_BOARDS)[number]): ProPreset | null => {
   const c = dbChip(b.chip)
   if (!c) return null
-  const base: ProPreset = { ...b, family: c.family, header: '', deviceDefine: '', startup: '', core: 'cortex-m4', sysclkHz: c.maxMHz * 1_000_000, flashBytes: 0, ramBytes: 0, openocdTarget: '' }
-  return applyChip(base, c)
+  return applyChip(c, { ...b, sysclkHz: c.maxMHz * 1_000_000 })
 }
 
-export const PRO_PRESETS: readonly ProPreset[] = [
-  ...BASE_PRESETS.map((p) => { const c = dbChip(p.chip); return c ? applyChip(p, c) : p }),
+const namedPresets = [
+  ...BASE_PRESETS.map((p) => { const c = dbChip(p.chip); return c ? applyChip(c, p) : p }),
   ...DB_BOARDS.map(fromDb).filter((p): p is ProPreset => !!p)
+]
+export const PRO_PRESETS: readonly ProPreset[] = [
+  ...namedPresets,
+  ...listChips().filter((c) => !namedPresets.some((p) => c.name === p.chip)).map((c) => applyChip(c))
 ]
 
 export const presetByChip = (chip: string): ProPreset | undefined => PRO_PRESETS.find((p) => p.chip === chip)

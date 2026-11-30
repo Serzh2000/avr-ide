@@ -2,7 +2,7 @@
 import { create } from 'zustand'
 import type { ProjectInfo, RecentItem, TreeNode } from '../../../main/files/types'
 import type { CliResult } from '../../../main/cli/types'
-import type { ProTemplate } from '../../../main/pro/project/scaffold'
+import type { BlinkOptions, ProTemplate } from '../../../main/pro/project/scaffold'
 import { BLOCKS_PENDING_FILE, blocksSketchDiffers, interruptedBlocksSave, parseSavedBlocks } from '../blocks/save'
 import { BLOCKS_FILE } from '../blocks/core/starter'
 import { useBuild } from '../build/useBuild'
@@ -44,7 +44,7 @@ interface ProjectStore {
   openRecent: (path: string) => Promise<void>
   /** Мастер: создаёт проект с выбранной платой и открывает его. */
   createProject: (name: string, parent: string | undefined, fqbn: string | null) => Promise<CreateProjectResult>
-  createStm32Project: (name: string, parent: string | undefined, chip: string, template: ProTemplate) => Promise<CliResult<{ needsSupport: boolean } | null>>
+  createStm32Project: (name: string, parent: string | undefined, chip: string, template: ProTemplate, blink?: BlinkOptions) => Promise<CliResult<{ needsSupport: boolean } | null>>
   /** Копирует пример в папку скетчей под именем и открывает его как проект. Возвращает текст ошибки или null. */
   openExample: (id: string, name: string) => Promise<string | null>
   closeProject: () => Promise<void>
@@ -238,9 +238,9 @@ export const useProject = create<ProjectStore>((set, get) => {
       return { kind: 'created', revision: r.data.revision }
     },
 
-    createStm32Project: async (name, parent, chip, template) => {
+    createStm32Project: async (name, parent, chip, template, blink) => {
       if (!(await get().confirmDiscard())) return { ok: true, data: null }
-      const r = await window.api.pro.create(name, parent, chip, template)
+      const r = await window.api.pro.create(name, parent, chip, template, blink)
       if (!r.ok) return r
       await applyProject(r.data.project, r.data.mainFile)
       return { ok: true, data: { needsSupport: r.data.needsSupport } }

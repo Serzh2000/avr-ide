@@ -42,6 +42,23 @@ export const programmerLabel = (k: string): string => (isProgrammerKind(k) ? PRO
 // ---------- USB ----------
 
 export const VID = { st: '0483', segger: '1366', arm: '0D28', rpi: '2E8A' } as const
+export const STLINK_V2_USB_ID = `${VID.st}:3748`
+
+interface FlashProbe {
+  kind: ProgrammerKind
+  serial?: string
+  usbId?: string
+  driver?: 'ok' | 'missing' | 'unknown'
+}
+
+export function isUnnumberedStLinkV2(probe: FlashProbe): boolean {
+  return probe.kind === 'stlink' && !probe.serial && probe.usbId === STLINK_V2_USB_ID
+}
+
+export function canFlashWithProbe(probe: FlashProbe, probes: readonly FlashProbe[]): boolean {
+  if (probe.driver === 'missing' || (!probe.serial && !isUnnumberedStLinkV2(probe))) return false
+  return probes.filter((p) => p.kind === probe.kind && (!probe.serial || p.serial === probe.serial)).length === 1
+}
 
 /** Известные CMSIS-DAP по VID:PID. Остальные ищутся по строке «CMSIS-DAP» в названии (так же делает OpenOCD). */
 export const CMSIS_DAP_IDS: Record<string, string> = {

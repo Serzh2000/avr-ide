@@ -1,5 +1,5 @@
 // Генератор базы чипов STM32 для Pro-режима: src/shared/pro/chips/*.ts
-//   node scripts/build-chipdb.mjs <каталог-с-источниками>
+//   node scripts/build-chipdb.mjs <каталог-с-источниками> [идентификаторы чипов через пробел]
 // Каталог источников (подкаталоги, скачанные заранее, ничего в репозиторий не кладётся):
 //   d-mcu/    — mcu/STM32*.xml из https://github.com/STMicroelectronics/STM32_open_pin_data (BSD-3-Clause)
 //   d-gpio/   — mcu/IP/GPIO-*_Modes.xml оттуда же (номера альтернативных функций AFn)
@@ -20,13 +20,22 @@ const rd = (d, f) => fs.readFileSync(path.join(SRC, d, f), 'utf8')
 const FLASH = (kb) => ['Flash', 'FLASH_BASE', kb, 'flash', 'объём — open-pin-data, адрес — CMSIS']
 const CHIPS = [
   { id: 'stm32f103c8', variant: '8', name: 'STM32F103C8T6', xml: [['STM32F103C(8-B)Tx.xml', 'LQFP48']], flashIdx: 0, hdr: 'stm32f103xb', define: 'STM32F103xB', repo: 'f1', svd: 'stm32f1/STM32F103.svd', ocd: 'stm32f1x.cfg', linker: null, ram: [['SRAM', 'SRAM_BASE', 'ram']] },
+  { id: 'stm32f103cb', variant: 'B', name: 'STM32F103CBT6', xml: [['STM32F103C(8-B)Tx.xml', 'LQFP48']], flashIdx: 1, hdr: 'stm32f103xb', define: 'STM32F103xB', repo: 'f1', svd: 'stm32f1/STM32F103.svd', ocd: 'stm32f1x.cfg', linker: null, ram: [['SRAM', 'SRAM_BASE', 'ram']] },
   { id: 'stm32f103rb', variant: 'B', name: 'STM32F103RBT6', xml: [['STM32F103R(8-B)Tx.xml', 'LQFP64']], flashIdx: 1, hdr: 'stm32f103xb', define: 'STM32F103xB', repo: 'f1', svd: 'stm32f1/STM32F103.svd', ocd: 'stm32f1x.cfg', linker: 'STM32F103RBTx_FLASH.ld', ram: [['SRAM', 'SRAM_BASE', 'ram']] },
   { id: 'stm32f401ce', variant: 'E', name: 'STM32F401CEU6', xml: [['STM32F401C(D-E)Ux.xml', 'UFQFPN48'], ['STM32F401C(D-E)Yx.xml', 'WLCSP49']], flashIdx: 1, hdr: 'stm32f401xe', define: 'STM32F401xE', repo: 'f4', svd: 'stm32f4/STM32F401.svd', ocd: 'stm32f4x.cfg', linker: null, ram: [['SRAM', 'SRAM1_BASE', 'ram']] },
   { id: 'stm32f401re', variant: 'E', name: 'STM32F401RET6', xml: [['STM32F401R(D-E)Tx.xml', 'LQFP64']], flashIdx: 1, hdr: 'stm32f401xe', define: 'STM32F401xE', repo: 'f4', svd: 'stm32f4/STM32F401.svd', ocd: 'stm32f4x.cfg', linker: null, ram: [['SRAM', 'SRAM1_BASE', 'ram']] },
+  { id: 'stm32f401rc', variant: 'C', name: 'STM32F401RCT6', xml: [['STM32F401R(B-C)Tx.xml', 'LQFP64']], flashIdx: 1, hdr: 'stm32f401xc', define: 'STM32F401xC', repo: 'f4', svd: 'stm32f4/STM32F401.svd', ocd: 'stm32f4x.cfg', linker: null, ram: [['SRAM', 'SRAM1_BASE', 'ram']] },
+  { id: 'stm32f401cc', variant: 'C', name: 'STM32F401CCU6', xml: [['STM32F401C(B-C)Ux.xml', 'UFQFPN48']], flashIdx: 1, hdr: 'stm32f401xc', define: 'STM32F401xC', repo: 'f4', svd: 'stm32f4/STM32F401.svd', ocd: 'stm32f4x.cfg', linker: null, ram: [['SRAM', 'SRAM1_BASE', 'ram']] },
   { id: 'stm32f411ce', variant: 'E', name: 'STM32F411CEU6', xml: [['STM32F411C(C-E)Ux.xml', 'UFQFPN48'], ['STM32F411C(C-E)Yx.xml', 'WLCSP49']], flashIdx: 1, hdr: 'stm32f411xe', define: 'STM32F411xE', repo: 'f4', svd: 'stm32f4/STM32F411.svd', ocd: 'stm32f4x.cfg', linker: null, ram: [['SRAM', 'SRAM1_BASE', 'ram']] },
   { id: 'stm32f411re', variant: 'E', name: 'STM32F411RET6', xml: [['STM32F411R(C-E)Tx.xml', 'LQFP64']], flashIdx: 1, hdr: 'stm32f411xe', define: 'STM32F411xE', repo: 'f4', svd: 'stm32f4/STM32F411.svd', ocd: 'stm32f4x.cfg', linker: null, ram: [['SRAM', 'SRAM1_BASE', 'ram']] },
+  { id: 'stm32f411rc', variant: 'C', name: 'STM32F411RCT6', xml: [['STM32F411R(C-E)Tx.xml', 'LQFP64']], flashIdx: 0, hdr: 'stm32f411xe', define: 'STM32F411xE', repo: 'f4', svd: 'stm32f4/STM32F411.svd', ocd: 'stm32f4x.cfg', linker: null, ram: [['SRAM', 'SRAM1_BASE', 'ram']] },
+  { id: 'stm32f411cc', variant: 'C', name: 'STM32F411CCU6', xml: [['STM32F411C(C-E)Ux.xml', 'UFQFPN48'], ['STM32F411C(C-E)Yx.xml', 'WLCSP49']], flashIdx: 0, hdr: 'stm32f411xe', define: 'STM32F411xE', repo: 'f4', svd: 'stm32f4/STM32F411.svd', ocd: 'stm32f4x.cfg', linker: null, ram: [['SRAM', 'SRAM1_BASE', 'ram']] },
   { id: 'stm32f446re', variant: 'E', name: 'STM32F446RET6', xml: [['STM32F446R(C-E)Tx.xml', 'LQFP64']], flashIdx: 1, hdr: 'stm32f446xx', define: 'STM32F446xx', repo: 'f4', svd: 'stm32f4/STM32F446.svd', ocd: 'stm32f4x.cfg', linker: 'STM32F446RETX_FLASH.ld',
     ram: [['SRAM1', 'SRAM1_BASE', 'diff:SRAM2_BASE', 'ram'], ['SRAM2', 'SRAM2_BASE', 'rest', 'ram']] },
+  { id: 'stm32f446rc', variant: 'C', name: 'STM32F446RCT6', xml: [['STM32F446R(C-E)Tx.xml', 'LQFP64']], flashIdx: 0, hdr: 'stm32f446xx', define: 'STM32F446xx', repo: 'f4', svd: 'stm32f4/STM32F446.svd', ocd: 'stm32f4x.cfg', linker: null,
+    ram: [['SRAM1', 'SRAM1_BASE', 'diff:SRAM2_BASE', 'ram'], ['SRAM2', 'SRAM2_BASE', 'rest', 'ram']] },
+  { id: 'stm32f405rg', name: 'STM32F405RGT6', xml: [['STM32F405RGTx.xml', 'LQFP64']], flashIdx: 0, hdr: 'stm32f405xx', define: 'STM32F405xx', repo: 'f4', svd: 'stm32f4/STM32F405.svd', ocd: 'stm32f4x.cfg', linker: null,
+    ram: [['SRAM1', 'SRAM1_BASE', 'diff:SRAM2_BASE', 'ram'], ['SRAM2', 'SRAM2_BASE', 'rest', 'ram'], ['CCM', 'CCMDATARAM_BASE', 'end:CCMDATARAM_END', 'ram']] },
   { id: 'stm32f407vg', variant: 'G', name: 'STM32F407VGT6', xml: [['STM32F407V(E-G)Tx.xml', 'LQFP100']], flashIdx: 1, hdr: 'stm32f407xx', define: 'STM32F407xx', repo: 'f4', svd: 'stm32f4/STM32F407.svd', ocd: 'stm32f4x.cfg', linker: null,
     ram: [['SRAM1', 'SRAM1_BASE', 'diff:SRAM2_BASE', 'ram'], ['SRAM2', 'SRAM2_BASE', 'rest', 'ram'], ['CCM', 'CCMDATARAM_BASE', 'end:CCMDATARAM_END', 'ram']] },
   { id: 'stm32f303re', variant: 'E', name: 'STM32F303RET6', xml: [['STM32F303R(D-E)Tx.xml', 'LQFP64']], flashIdx: 1, hdr: 'stm32f303xe', define: 'STM32F303xE', repo: 'f3', svd: 'stm32f3/STM32F303.svd', ocd: 'stm32f3x.cfg', linker: 'STM32F303RETx_FLASH.ld',
@@ -119,7 +128,9 @@ function afTable(ver) {
 const q = (v) => JSON.stringify(v)
 const issues = []
 
-for (const cfg of CHIPS) {
+const selected = process.argv.slice(3)
+for (const id of selected) if (!CHIPS.some((cfg) => cfg.id === id)) throw new Error(`Неизвестный чип: ${id}`)
+for (const cfg of CHIPS.filter((c) => !selected.length || selected.includes(c.id))) {
   const pkgs = cfg.xml.map(([f, label]) => ({ ...parseMcu(f), file: f, label }))
   const m0 = pkgs[0]
   const fi = cfg.flashIdx

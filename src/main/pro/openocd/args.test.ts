@@ -6,7 +6,7 @@ import type { Probe } from '../interfaces'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { knownTarget, baseArgs, eraseArgs, formatOf, gdbServerArgs, pickTarget, probeCheckArgs, programArgs, tclPath } from './args'
-import { PRO_PRESETS, defaultProject } from '../project/presets'
+import { PRO_PRESETS, defaultProject, presetByChip } from '../project/presets'
 
 const T = { target: 'target/stm32f1x.cfg' }
 
@@ -103,6 +103,12 @@ test('проверяем наличие штатных скриптов и од�
     const { base } = await programmer.prepare(ctx, a, {})
     assert.equal(base.interfaceFile, await realpath(iface))
     assert.equal(base.target, await realpath(target))
+    const hla = join(scripts, 'interface', 'stlink-hla.cfg')
+    await writeFile(hla, '# интерфейс HLA из новой сборки')
+    assert.equal((await programmer.prepare(ctx, a, {})).base.interfaceFile, await realpath(hla))
+    probes = [b]
+    await assert.rejects(programmer.prepare(ctx, a, {}), /не найден/)
+    probes = [a]
     const file = join(root, 'app.elf')
     await writeFile(file, 'прошивка')
     await assert.rejects(programmer.flash(ctx, a, { file }), /серийного номера/)
@@ -124,6 +130,28 @@ test('запись и стирание проверяют DEV_ID и Flash в т�
   for (const command of [flash, erase]) assert.match(command, /read_memory 0xe0042000 32 1[\s\S]+read_memory 0x1fff7a22 16 1[\s\S]+!= 0x431/)
   assert.ok(flash.indexOf(CHIP_MATCH) < flash.indexOf('program {test'))
   assert.ok(erase.indexOf(CHIP_MATCH) < erase.indexOf('flash erase_sector'))
+})
+
+test('F4 RCT6: профиль на 256 КБ, совместимость при большей Flash и подсказка для другой линейки', async () => {
+  const { chipIdentityFor } = await import('./args')
+  const { wrongChipError } = await import('./programmer')
+  const { searchChips } = await import('../../../shared/pro/chipdb')
+  const f401 = defaultProject('F401', presetByChip('STM32F401RCT6')!)
+  const f411 = defaultProject('F411', presetByChip('STM32F411RCT6')!)
+  assert.deepEqual(searchChips('STM32f4rct6').map((c) => c.name), ['STM32F401RCT6', 'STM32F411RCT6', 'STM32F446RCT6'])
+  assert.equal(f401.target.memory.ram.size, 64 * 1024)
+  assert.equal(f411.target.memory.ram.size, 128 * 1024)
+  assert.equal(chipIdentityFor(f401).devId, 0x423)
+  assert.deepEqual(chipIdentityFor(f401).programFlashKB, [256])
+  assert.deepEqual(new Set(chipIdentityFor(f411).programFlashKB), new Set([256, 512]))
+  f411.target.chip = 'stm32f411rc'
+  f411.target.memory.flash.size = 512 * 1024
+  assert.deepEqual(chipIdentityFor(f411).programFlashKB, [512], 'вся область проекта должна помещаться')
+  const mismatch = wrongChipError('AVRIDE_CHIP_FOUND 423 256\nError: AVRIDE_WRONG_CHIP', { root: '.', project: f411, configuration: 'Debug' })
+  assert.equal(mismatch.suggestedChip, undefined)
+  assert.equal(mismatch.suggestedQuery, 'STM32F401 256')
+  assert.match(mismatch.hint, /STM32F401RCT6.*STM32F401CCU6/)
+  assert.match(mismatch.hint, /STM32F401, 256 КБ Flash, DEV_ID 0x423/)
 })
 
 test('серийный номер ищется только у программаторов указанного типа', async () => {

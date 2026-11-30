@@ -72,6 +72,7 @@ interface UiState extends Persisted {
   /** Открыт мастер «Создать проект» */
   wizard: false | 'choose' | 'arduino' | 'stm32'
   wizardChip: string | null
+  wizardQuery: string
   picker: Picker
   /** Режим «во весь экран» для вкладки конструктора/справочника (не сохраняется) */
   fullscreen: boolean
@@ -87,7 +88,7 @@ interface UiState extends Persisted {
   setCursor: (line: number, col: number) => void
   notify: (text: string, opts?: NoticeOpts) => void
   setPalette: (m: UiState['palette']) => void
-  setWizard: (v: boolean | UiState['wizard'], chip?: string) => void
+  setWizard: (v: boolean | UiState['wizard'], options?: { chip?: string; query?: string }) => void
   setPicker: (p: Picker) => void
   setHelp: (v: boolean) => void
   /** Запускает тур с шага n (null — закрыть) */
@@ -110,6 +111,7 @@ export const useUi = create<UiState>((set, get) => ({
   palette: null,
   wizard: false,
   wizardChip: null,
+  wizardQuery: '',
   picker: null,
   fullscreen: false,
   searchNonce: 0,
@@ -128,7 +130,7 @@ export const useUi = create<UiState>((set, get) => ({
     setTimeout(() => { if (get().notice?.id === id) set({ notice: null }) }, opts?.action ? 9000 : 5000)
   },
   setPalette: (m) => set({ palette: m }),
-  setWizard: (v, chip) => set({ wizard: v === true ? 'choose' : v, wizardChip: v === 'stm32' ? chip ?? null : null }),
+  setWizard: (v, options) => set({ wizard: v === true ? 'choose' : v, wizardChip: options?.chip ?? null, wizardQuery: options?.query ?? '' }),
   setPicker: (p) => set({ picker: p }),
   setHelp: (v) => set({ help: v }),
   setTour: (v) => set({ tour: v }),

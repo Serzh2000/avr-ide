@@ -118,12 +118,10 @@ export default function ProHeader(): ReactNode {
                 {Object.keys(project.configurations).map((n) => <option key={n} value={n}>{n}</option>)}
               </Select>
             </label>
-            <span className="pro-dot hlabel" aria-hidden="true">·</span>
             <span className="pro-field" data-testid="pro-target" title={`${project.target.chip}${project.target.board ? ' · ' + project.target.board : ''}`}>
               <span className="pro-field-label hlabel">Цель:</span>
               <Chip icon="board">{shortChip(project.target.chip)}</Chip>
             </span>
-            <span className="pro-dot hlabel" aria-hidden="true">·</span>
             <span className="pro-field" data-testid="pro-programmer" title="Программатор и интерфейс отладки">
               <span className="pro-field-label hlabel">Программатор:</span>
               <Chip icon="plug" tone={hp.missing ? 'warn' : undefined} onClick={() => openBottom('hw')} title={`${hp.text}: открыть панель «Прошивка» (выбор программатора)`}>

@@ -46,9 +46,19 @@ export const SUPPORT_DEVICES: Record<string, SupportSet> = {
   "commit": "8c79dcf2f1d866d139a5d66240083ae6194b6dd1",
   "files": [
    {
+    "path": "Include/stm32f401xc.h",
+    "size": 644555,
+    "sha1": "dab21fbd845a3833fbbd3a825f9e0f9eb416dd3d"
+   },
+   {
     "path": "Include/stm32f401xe.h",
     "size": 644555,
     "sha1": "32eee1b1062659173d16ddff0c83e35c6fce4be1"
+   },
+   {
+    "path": "Include/stm32f405xx.h",
+    "size": 1087506,
+    "sha1": "da60f00ad827ca8ad0b4fa59271f65ed2f2264e4"
    },
    {
     "path": "Include/stm32f407xx.h",
@@ -76,9 +86,19 @@ export const SUPPORT_DEVICES: Record<string, SupportSet> = {
     "sha1": "15208a55650c6b8085f9b4e42cc603736420b6cd"
    },
    {
+    "path": "Source/Templates/gcc/startup_stm32f401xc.s",
+    "size": 20147,
+    "sha1": "74f0f71e692237d9d815358e36b18ffeb4703e8d"
+   },
+   {
     "path": "Source/Templates/gcc/startup_stm32f401xe.s",
     "size": 20084,
     "sha1": "b5f41109e1ed613aa3934630df0ffa3a66c57d41"
+   },
+   {
+    "path": "Source/Templates/gcc/startup_stm32f405xx.s",
+    "size": 22523,
+    "sha1": "426042c4de5cfc2ac9a52d33848578c20b43e491"
    },
    {
     "path": "Source/Templates/gcc/startup_stm32f407xx.s",
@@ -481,6 +501,11 @@ export const SUPPORT_CORES: Record<string, SupportSet> = {
     "path": "Core/Include/core_cm0plus.h",
     "size": 49524,
     "sha1": "d104965db5198d5b45737d48abb3981fc1936ba2"
+   },
+   {
+    "path": "Core/Include/mpu_armv7.h",
+    "size": 11690,
+    "sha1": "66ef59b4a0bff6e7f2d077cbaa235b55f5e1bfb2"
    },
    {
     "path": "LICENSE.txt",

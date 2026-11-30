@@ -11,6 +11,7 @@ import type { LibsForSketchOptions, ProjectLibrary } from '../main/libs/types'
 import type { ProActionKind, ProActionResult, ProReadResult } from '../main/pro/ipc'
 import type { BuildReportDto, PreflightResult, ProProgressEvent, SupportStatus, ToolchainStatus } from '../main/pro/build/types'
 import type { ProProject } from '../main/pro/project/types'
+import type { BlinkOptions, ProTemplate } from '../main/pro/project/scaffold'
 import type { Breakpoint, DebugEvent, DebugState, DebugVar, DisasmLine, Probe, ProviderStatus, StackFrame } from '../main/pro/interfaces'
 import type { FlashOutcome, FlashRequest, SvdInfo, SvdPeripheralBrief, SwoOutcome, SwoRequest, ToolsStatus } from '../main/pro/hardware'
 import type { SwoChunk } from '../main/pro/openocd/swo'
@@ -89,7 +90,7 @@ const api = {
     /** avride.project.json открытой папки: найден ли и корректен ли */
     readProject: () => inv<ProReadResult>('pro:read-project'),
     /** Создаёт папку проекта (структура, avride.project.json) и открывает её в main; дальше renderer вызывает project.open */
-    create: (name: string, parent: string | undefined, chip: string, template: 'empty' | 'blink' | 'swo') => inv<{ project: ProjectInfo; mainFile: string; needsSupport: boolean }>('pro:create', name, parent, chip, template),
+    create: (name: string, parent: string | undefined, chip: string, template: ProTemplate, blink?: BlinkOptions) => inv<{ project: ProjectInfo; mainFile: string; needsSupport: boolean }>('pro:create', name, parent, chip, template, blink),
     /** Сборка, очистка, прошивка, отладка выбранной конфигурации (пока — понятная ошибка «не реализовано») */
     action: (kind: ProActionKind, configuration: string) => inv<ProActionResult>('pro:action', kind, configuration),
     /** Компилятор ARM: найден ли, где, сведения о пакете для установки одной кнопкой */

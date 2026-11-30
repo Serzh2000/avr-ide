@@ -145,7 +145,7 @@ export default function App(): ReactNode {
       <ProjectWizard />
       <PageWizardHost />
       <CircuitPythonDialog />
-      <FlashWizard />
+      {proMode && <FlashWizard />}
       <ProBuildDialogs />
       <DialogHost />
       <Toast />

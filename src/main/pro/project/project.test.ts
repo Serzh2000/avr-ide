@@ -2,11 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { migrateProject } from './migrate'
 import { PRO_PRESETS, defaultProject, presetByChip } from './presets'
-import { PRO_TEMPLATES, scaffoldFiles, templateSupported } from './scaffold'
+import { PRO_TEMPLATES, blinkGpios, defaultBlinkGpio, scaffoldFiles, templateSupported, templateUnavailableReason } from './scaffold'
 import { parseProjectText, serializeProject } from './serialize'
 import { flagsFor } from '../build/flags'
 import { SCHEMA_VERSION } from './types'
 import { formatIssues, isProjectPath, validateProject } from './validate'
+import { listChips } from '../../../shared/pro/chipdb'
 
 const blue = presetByChip('STM32F103C8T6')!
 const good = (): Record<string, unknown> => JSON.parse(serializeProject(defaultProject('Blink', blue)))
@@ -46,6 +47,7 @@ test('валидатор: проект Blue Pill из мастера корре�
 })
 
 test('валидатор: все пресеты мастера проходят проверку', () => {
+  for (const chip of listChips()) assert.ok(presetByChip(chip.name), chip.name)
   for (const p of PRO_PRESETS) {
     const r = validateProject(defaultProject('P', p))
     assert.ok(r.ok, p.chip + ': ' + (r.ok ? '' : formatIssues(r.errors)))
@@ -161,18 +163,37 @@ test('шаблоны: файлы структуры и содержимое дл
   assert.match(f['startup/startup_stm32f103xb.s'], /заготовка/)
 })
 
-test('шаблоны: пустой main и все пресеты × оба шаблона', () => {
+test('шаблоны: мигание доступно для каждого пресета STM32', () => {
   assert.doesNotMatch(scaffoldFiles('E', blue, 'empty')['src/main.c'], /GPIOC/)
+  for (const p of PRO_PRESETS) assert.ok(templateSupported('blink', p), p.chip)
   for (const p of PRO_PRESETS) for (const t of PRO_TEMPLATES) {
-    if (!templateSupported(t.id, p)) { assert.throws(() => scaffoldFiles('Proj', p, t.id), /ITM/); continue }
+    if (!templateSupported(t.id, p)) {
+      assert.throws(() => scaffoldFiles('Proj', p, t.id), { message: templateUnavailableReason(t.id, p)! })
+      continue
+    }
     const f = scaffoldFiles('Proj', p, t.id)
     if (t.id === 'swo') assert.match(f['src/main.c'], /ITM_SendChar[\s\S]*_write|_write[\s\S]*ITM_SendChar/)
     assert.match(f['src/main.c'], new RegExp(`#include "${p.header}"`))
-    if (t.id === 'blink') assert.match(f['src/main.c'], new RegExp(`GPIO${p.led.port}->`))
+    if (t.id === 'blink') {
+      assert.match(f['src/main.c'], new RegExp(`GPIO${p.led?.port ?? defaultBlinkGpio(blinkGpios(p))[1]}->`))
+      assert.match(f['src/main.c'], /SysTick_Config\(SystemCoreClock \/ 1000u\)/)
+    }
     assert.ok(parseProjectText(f['avride.project.json']).ok, p.chip)
     const paths = JSON.parse(f['avride.project.json']) as { startupFile: string; linkerScript: string }
     assert.ok(paths.startupFile in f && paths.linkerScript in f, 'файлы startup и linker созданы: ' + p.chip)
   }
+})
+
+test('мигание STM32F401RCT6: GPIO корпуса и полярность управляют BSRR', () => {
+  const p = presetByChip('STM32F401RCT6')!
+  assert.ok(blinkGpios(p).includes('PC13'))
+  assert.ok(!blinkGpios(p).includes('PD12'))
+  const high = scaffoldFiles('Blink', p, 'blink')['src/main.c']
+  assert.match(high, /for \(;;\) \{\s+GPIOA->BSRR = \(1u << 5u\);/)
+  const low = scaffoldFiles('Blink', p, 'blink', { gpio: 'PC13', active: 'low' })['src/main.c']
+  assert.match(low, /RCC_AHB1ENR_GPIOCEN/)
+  assert.match(low, /for \(;;\) \{\s+GPIOC->BSRR = \(1u << 29u\);\s+delay_ms\(500u\);\s+GPIOC->BSRR = \(1u << 13u\);/)
+  assert.throws(() => scaffoldFiles('Blink', p, 'blink', { gpio: 'PD12', active: 'high' }), /GPIO/)
 })
 
 test('программатор: kind jlink и cmsis-dap допустимы; старый файл без kind и interface читается как ST-Link/SWD', () => {

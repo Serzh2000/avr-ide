@@ -106,13 +106,20 @@ export function memoryMap(chip: ChipRecord | string): RegionRow[] {
   return c ? c.regions : []
 }
 
+/** При неполной маркировке STM32F4RCT6 ищем все варианты с таким окончанием. */
+export function matchesChipName(name: string, word: string): boolean {
+  const part = name.toLowerCase()
+  const short = /^stm32f4([a-z]{3}\d)$/.exec(word)
+  return part.includes(word) || (!!short && /^stm32f4\d{2}[a-z]{3}\d$/.test(part) && part.slice(9) === short[1])
+}
+
 /** Поиск по названию, семейству, ядру, корпусу и обозначению линейки. Слова — через пробел, все должны найтись. */
 export function searchChips(query: string): ChipRecord[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean)
   if (!words.length) return CHIPS
   return CHIPS.filter((c) => {
     const hay = [c.id, c.name, c.family, c.line, c.core, ...c.packages.flatMap((p) => [p.name, p.part])].join(' ').toLowerCase()
-    return words.every((w) => hay.includes(w))
+    return words.every((w) => hay.includes(w) || matchesChipName(c.name, w))
   })
 }
 

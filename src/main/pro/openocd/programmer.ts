@@ -4,7 +4,8 @@ import { existsSync } from 'fs'
 import { realpath, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { checkedPath } from '../../files/safe-file'
-import { PROGRAMMERS } from '../../../shared/pro/programmers'
+import { listChips } from '../../../shared/pro/chipdb'
+import { isUnnumberedStLinkV2, PROGRAMMERS } from '../../../shared/pro/programmers'
 import type { ChildProcessWithoutNullStreams } from 'child_process'
 import type { FlashOptions, GdbServerHandle, Probe, ProgrammerProvider, ProjectContext, RunOptions } from '../interfaces'
 import { CHIP_MATCH, ERASE_COMPLETE, chipIdentityFor, eraseArgs, gdbServerArgs, pickTarget, programArgs, projectProgrammer } from './args'
@@ -16,6 +17,28 @@ import type { ProgrammerKind } from '../../../shared/pro/programmers'
 import { lineReader, runTool, scriptsDirFor, spawnTool } from './runner'
 
 export type OpenocdLocator = () => string | null
+
+export function wrongChipError(log: string, ctx: ProjectContext): FlashError {
+  const found = /^AVRIDE_CHIP_FOUND ([0-9a-f]{3}) (\d+)\s*$/im.exec(log)
+  if (!found) return ERR.wrongTarget
+  const [, id, bytesInKB] = found
+  const flashKB = Number(bytesInKB)
+  const candidates = listChips().filter((c) => c.dieId.toLowerCase() === 'die' + id.toLowerCase() && c.flashKB === flashKB)
+  const lines = new Set(candidates.map((c) => c.line))
+  const line = lines.size === 1 ? candidates[0].line : undefined
+  const actual = `${line ? line + ', ' : ''}${flashKB} КБ Flash, DEV_ID 0x${id}`
+  const expected = `${ctx.project.target.chip}, ${ctx.project.target.memory.flash.size / 1024} КБ Flash в проекте`
+  const suggestedChip = candidates.length === 1 && candidates[0].name !== ctx.project.target.chip ? candidates[0].name : undefined
+  const suggestedQuery = candidates.length > 1 && line ? `${line} ${flashKB}` : undefined
+  return {
+    ...ERR.wrongTarget,
+    title: 'Настройки проекта не подходят подключённому МК',
+    hint: `Обнаружен ${actual}. Выбрано: ${expected}. ` + (candidates.length
+      ? `Модели в каталоге с таким ID и объёмом Flash: ${candidates.map((c) => c.name).join(', ')}. Выберите модель по маркировке на корпусе и пересоберите проект.`
+      : 'Сверьте маркировку на корпусе и карту памяти проекта перед сборкой.'),
+    suggestedChip, suggestedQuery
+  }
+}
 
 export function freePort(): Promise<number> {
   return new Promise((res, rej) => {
@@ -70,8 +93,11 @@ export class OpenOcdProgrammer implements ProgrammerProvider {
       if (!dir) throw new Error('Нет папки scripts.')
       const scripts = await realpath(dir)
       const targetPath = await checkedPath(scripts, join(scripts, target))
-      const interfaceFile = await checkedPath(scripts, join(scripts, PROGRAMMERS[kind].interfaceFile))
-      if (targetPath !== join(scripts, target) || interfaceFile !== join(scripts, PROGRAMMERS[kind].interfaceFile) ||
+      const hlaConfig = join(scripts, 'interface/stlink-hla.cfg')
+      // Новые сборки OpenOCD перенесли драйвер HLA в отдельный скрипт.
+      const interfacePath = kind === 'stlink' && existsSync(hlaConfig) ? hlaConfig : join(scripts, PROGRAMMERS[kind].interfaceFile)
+      const interfaceFile = await checkedPath(scripts, interfacePath)
+      if (targetPath !== join(scripts, target) || interfaceFile !== interfacePath ||
           !(await stat(targetPath)).isFile() || !(await stat(interfaceFile)).isFile()) throw new Error('Нет штатных файлов OpenOCD.')
       return { exe, kind, probe: p, base: { programmer: kind, scripts, target: targetPath, interfaceFile, serial: p.serial, speedKhz: o.speedKhz, resetMode: o.resetMode } }
     } catch {
@@ -82,11 +108,12 @@ export class OpenOcdProgrammer implements ProgrammerProvider {
   async flash(ctx: ProjectContext, probe: Probe | null, opts: FlashOptions & RunOptions): Promise<void> {
     if (!existsSync(opts.file)) throw new FlashFailure({ ...ERR.unknown, title: 'Нет файла прошивки', hint: 'Сначала соберите проект (кнопка «Собрать»).' })
     const { exe, base, kind, probe: pr } = await this.prepare(ctx, probe, opts)
-    if (!pr.serial) throw new FlashFailure({ ...ERR.unknown, title: 'У программатора нет серийного номера',
-      hint: 'Для прошивки подключите программатор с уникальным серийным номером.' })
+    const stlinkV2Only = isUnnumberedStLinkV2(pr)
+    if (!pr.serial && !stlinkV2Only) throw new FlashFailure({ ...ERR.unknown, title: 'У программатора нет серийного номера',
+      hint: 'Для этого типа программатора нужен уникальный серийный номер.' })
     const chipIdentity = chipIdentityFor(ctx.project)
     const address = opts.address ?? ctx.project.target.memory.flash.origin
-    const args = programArgs({ ...base, chipIdentity, file: opts.file, address, verify: opts.verify, reset: opts.reset })
+    const args = programArgs({ ...base, stlinkV2Only, chipIdentity, file: opts.file, address, verify: opts.verify, reset: opts.reset })
     opts.onLog?.(`> openocd ${args.join(' ')}`)
     opts.onPhase?.('connect', 'Подключение к плате', 0.05)
     const r = await runTool(exe, args, {
@@ -95,7 +122,7 @@ export class OpenOcdProgrammer implements ProgrammerProvider {
     })
     if (r.cancelled) throw new FlashFailure(ERR.cancelled)
     if (r.timedOut) throw new FlashFailure(ERR.timeout)
-    if (r.log.includes('AVRIDE_WRONG_CHIP')) throw new FlashFailure({ ...ERR.unknown, title: 'Подключён другой контроллер', hint: 'Проверьте модель микроконтроллера и кабель SWD.' })
+    if (r.log.includes('AVRIDE_WRONG_CHIP')) throw new FlashFailure(wrongChipError(r.log, ctx))
     if (r.code !== 0) throw new FlashFailure(this.explain(r.log, kind, pr))
     if (!r.log.split(/\r?\n/).some((line) => line.trim() === CHIP_MATCH)) throw new FlashFailure({ ...ERR.unknown, title: 'Контроллер не подтверждён', hint: 'Проверьте модель платы и журнал OpenOCD.' })
     this.lastSummary = summarizeFlash(r.log)
@@ -112,7 +139,7 @@ export class OpenOcdProgrammer implements ProgrammerProvider {
     const r = await runTool(exe, args, { signal: opts.signal, timeoutMs: 120000, onLine: (l) => opts.onLog?.(l) })
     if (r.cancelled) throw new FlashFailure(ERR.cancelled)
     if (r.timedOut) throw new FlashFailure(ERR.timeout)
-    if (r.log.includes('AVRIDE_WRONG_CHIP')) throw new FlashFailure({ ...ERR.unknown, title: 'Подключён другой контроллер', hint: 'Проверьте модель микроконтроллера и кабель SWD.' })
+    if (r.log.includes('AVRIDE_WRONG_CHIP')) throw new FlashFailure(wrongChipError(r.log, ctx))
     if (r.code !== 0) throw new FlashFailure(this.explain(r.log, kind, pr))
     if (!r.log.split(/\r?\n/).some((line) => line.trim() === CHIP_MATCH)) throw new FlashFailure({ ...ERR.unknown, title: 'Контроллер не подтверждён', hint: 'Проверьте модель платы и журнал OpenOCD.' })
     if (!r.log.split(/\r?\n/).some((line) => line.trim() === ERASE_COMPLETE)) {

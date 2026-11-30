@@ -2,11 +2,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { validateSketchName } from '../../../main/files/naming'
-import { PRO_PRESETS } from '../../../main/pro/project/presets'
-import { PRO_TEMPLATES, templateSupported } from '../../../main/pro/project/scaffold'
-import type { ProTemplate } from '../../../main/pro/project/scaffold'
+import { matchesChipName } from '../../../shared/pro/chipdb'
+import { PRO_PRESETS, presetByChip } from '../../../main/pro/project/presets'
+import type { ProPreset } from '../../../main/pro/project/presets'
+import { PRO_TEMPLATES, blinkGpios, defaultBlinkGpio, templateSupported, templateUnavailableReason } from '../../../main/pro/project/scaffold'
+import type { BlinkOptions, ProTemplate } from '../../../main/pro/project/scaffold'
 import { Icon } from '../shell/icons'
-import { Button, Dialog, Field, Spinner } from '../shell/kit'
+import { Button, Dialog, Field, Select, Spinner } from '../shell/kit'
 import { useProject } from '../shell/project'
 import { useUi } from '../shell/ui'
 import { useProBuild } from './buildStore'
@@ -14,15 +16,30 @@ import './pro.css'
 
 const KB = (n: number): string => `${n / 1024} КБ`
 
+function matchesTarget(p: ProPreset, query: string): boolean {
+  const tokens = query.toLowerCase().split(/\s+/).filter(Boolean)
+  const description = `${p.board} ${p.family}`.toLowerCase()
+  return tokens.every((word) => matchesChipName(p.chip, word) || description.includes(word) || (/^\d+$/.test(word) && p.flashBytes === Number(word) * 1024))
+}
+
 function Wizard(): ReactNode {
   const close = (): void => useUi.getState().setWizard(false)
-  const [chip, setChip] = useState(() => PRO_PRESETS.find((p) => p.chip === useUi.getState().wizardChip)?.chip ?? PRO_PRESETS[0].chip)
-  const [q, setQ] = useState('')
+  const [chip, setChip] = useState(() => {
+    const { wizardChip, wizardQuery } = useUi.getState()
+    return (presetByChip(wizardChip ?? '') ?? PRO_PRESETS.find((p) => matchesTarget(p, wizardQuery)) ?? PRO_PRESETS[0]).chip
+  })
+  const [q, setQ] = useState(() => useUi.getState().wizardQuery)
   const [name, setName] = useState('')
-  const [template, setTemplate] = useState<ProTemplate>('blink')
-  const preset = PRO_PRESETS.find((p) => p.chip === chip) ?? PRO_PRESETS[0]
-  // у выбранного чипа нет ITM (Cortex-M0/M0+): шаблон «printf через SWO» возвращается к «Мигание»
-  useEffect(() => { if (!templateSupported(template, preset)) setTemplate('blink') }, [chip]) // eslint-disable-line react-hooks/exhaustive-deps
+  const [preferredTemplate, setTemplate] = useState<ProTemplate>('blink')
+  const preset = presetByChip(chip) ?? PRO_PRESETS[0]
+  const defaultTemplate = templateSupported('blink', preset) ? 'blink' : 'empty'
+  const template = templateSupported(preferredTemplate, preset) ? preferredTemplate : defaultTemplate
+  const [ledChoices, setLedChoices] = useState<Record<string, BlinkOptions>>({})
+  const gpios = useMemo(() => blinkGpios(preset), [preset])
+  const blink = template === 'blink' && !preset.led
+    ? ledChoices[chip] ?? { gpio: defaultBlinkGpio(gpios), active: 'high' as const }
+    : undefined
+  const setBlink = (options: BlinkOptions): void => setLedChoices((previous) => ({ ...previous, [chip]: options }))
   const [parent, setParent] = useState('')
   const [base, setBase] = useState('')
   const [remote, setRemote] = useState<string | null>(null)
@@ -65,9 +82,7 @@ function Wizard(): ReactNode {
     return () => { ok = false; clearTimeout(t) }
   }, [name, parent])
 
-  const tokens = q.toLowerCase().split(/\s+/).filter(Boolean)
-  const shown = useMemo(() => PRO_PRESETS.filter((p) => tokens.every((t) => (p.chip + ' ' + p.board + ' ' + p.family).toLowerCase().includes(t))), [q]) // eslint-disable-line react-hooks/exhaustive-deps
-  const sel = PRO_PRESETS.find((p) => p.chip === chip)!
+  const shown = useMemo(() => PRO_PRESETS.filter((p) => matchesTarget(p, q)), [q])
   const nameError = name ? (local ?? remote) : null
   const canCreate = !!name && !local && !remote && !checking && !busy
 
@@ -82,7 +97,7 @@ function Wizard(): ReactNode {
   const create = async (): Promise<void> => {
     if (!canCreate) return
     setBusy(true); setErr(null)
-    const r = await useProject.getState().createStm32Project(name, parent || undefined, chip, template)
+    const r = await useProject.getState().createStm32Project(name, parent || undefined, chip, template, blink)
     if (!r.ok) { if (alive.current) { setBusy(false); setErr(r.error) } return }
     if (!r.data) { setBusy(false); return }
     close()
@@ -118,17 +133,41 @@ function Wizard(): ReactNode {
             ))}
             {shown.length === 0 && <div className="wz-empty">Ничего не найдено. Попробуйте «F103», «F4» или «Nucleo».</div>}
           </div>
-          <div className="pro-wz-note dim small">Список пополняется вместе с базой чипов. Объёмы памяти из даташитов ST.</div>
+          <div className="pro-wz-note">
+            <button type="button" className="link-btn" data-testid="pro-wz-stm32duino" disabled={busy}
+              onClick={() => useUi.getState().setWizard('arduino', { query: 'STM32' })}>Другие платы через STM32duino</button>
+            <span className="dim small"> для проектов Arduino</span>
+          </div>
 
           <Field label="Имя проекта" hint="Латинские буквы, цифры, «_» и «-». Это имя папки." error={nameError ?? undefined}>
             <input data-testid="wz-name" className={'input' + (nameError ? ' invalid' : '')} value={name} spellCheck={false} autoComplete="off" aria-invalid={!!nameError}
               onChange={(e) => { touched.current = true; setName(e.target.value); setErr(null) }} onKeyDown={(e) => { if (e.key === 'Enter') void create() }} />
           </Field>
-          <Field label="Шаблон" hint={PRO_TEMPLATES.find((t) => t.id === template)?.hint}>
+          <Field label="Шаблон" hint={template === 'blink' && preset.led
+            ? `Светодиод платы · ${preset.led.name} · включается ${preset.led.on === 'low' ? 'низким' : 'высоким'} уровнем`
+            : PRO_TEMPLATES.find((t) => t.id === template)?.hint}>
             <div className="pro-template-select" role="group" aria-label="Шаблон">
-              {PRO_TEMPLATES.map((t) => { const ok = templateSupported(t.id, preset); return <button key={t.id} data-testid={'pro-tpl-' + t.id} aria-pressed={template === t.id} className={template === t.id ? 'on' : ''} disabled={!ok} title={ok ? undefined : 'У ядра этого чипа (Cortex-M0/M0+) нет блока ITM'} onClick={() => setTemplate(t.id)}>{t.title}</button> })}
+              {PRO_TEMPLATES.map((t) => {
+                const reason = templateUnavailableReason(t.id, preset)
+                return <button key={t.id} data-testid={'pro-tpl-' + t.id} aria-pressed={template === t.id} className={template === t.id ? 'on' : ''} disabled={!!reason} title={reason ?? undefined} onClick={() => setTemplate(t.id)}>{t.title}</button>
+              })}
             </div>
           </Field>
+          {blink && <div className="pro-blink-fields">
+            <Field stack label="GPIO светодиода">
+              <Select data-testid="pro-blink-gpio" value={blink.gpio} disabled={busy} onChange={(e) => setBlink({ ...blink, gpio: e.target.value })}>
+                {gpios.map((pin) => <option key={pin} value={pin}>{pin}</option>)}
+              </Select>
+            </Field>
+            <Field stack label="Уровень включения">
+              <Select data-testid="pro-blink-active" value={blink.active} disabled={busy}
+                onChange={(e) => setBlink({ ...blink, active: e.target.value === 'low' ? 'low' : 'high' })}>
+                <option value="high">Высокий (1)</option>
+                <option value="low">Низкий (0)</option>
+              </Select>
+            </Field>
+            <p className="dim small pro-blink-hint">Выберите вывод и полярность по схеме платы. Внешний светодиод подключайте через резистор.</p>
+          </div>}
           <div className="form-row">
             <div className="form-label">Папка для проекта STM32</div>
             <div className="loc-row">
@@ -141,7 +180,7 @@ function Wizard(): ReactNode {
             <div className="pro-wz-files dim small" data-testid="pro-wz-preview">
               {name || '…'}: avride.project.json · src/main.c · include/ · startup/ · linker/ · drivers/CMSIS/ · .gitignore · README.md
             </div>
-            <div className="dim small">{sel.chip}: {sel.board}, ядро {sel.core}, Flash {KB(sel.flashBytes)}, RAM {KB(sel.ramBytes)}</div>
+            <div className="dim small">{preset.chip}: {preset.board}, ядро {preset.core}, Flash {KB(preset.flashBytes)}, RAM {KB(preset.ramBytes)}</div>
           </div>
           {err && <div className="field-error">{err}</div>}
         </div>

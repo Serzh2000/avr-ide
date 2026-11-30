@@ -19,6 +19,11 @@ export function ErrorCard({ e, onRetry }: { e: FlashError; onRetry?: () => void 
   const main = e.kind === 'no-openocd' ? { label: 'Установить OpenOCD', run: () => { useUi.getState().showBottom('hw'); void act.planInstall() } }
     : e.kind === 'no-probe' || e.kind === 'no-driver' ? { label: 'Проверить программатор снова', run: () => void act.refreshProbes() }
     : e.kind === 'read-protected' ? { label: 'Стереть всю память…', run: () => { const { config, project } = useProStore.getState(); void act.eraseAll(config, project?.target.chip) } }
+    : e.suggestedChip || e.suggestedQuery ? { label: e.suggestedChip ? `Создать проект для ${e.suggestedChip}` : 'Подобрать чип', run: () => {
+        const ui = useUi.getState()
+        ui.closeFlash()
+        ui.setWizard('stm32', { chip: e.suggestedChip, query: e.suggestedQuery })
+      } }
     : onRetry ? { label: 'Повторить', run: onRetry } : null
   return (
     <div className="hw-card err" role="alert" data-testid="hw-error" data-kind={e.kind}>

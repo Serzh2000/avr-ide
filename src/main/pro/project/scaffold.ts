@@ -1,19 +1,41 @@
 // Заготовки файлов нового Pro-проекта (чистые функции: возвращают «путь → содержимое», запись на диск делает main).
 import { defaultProject, linkerPathOf, startupPathOf } from './presets'
-import type { ProPreset } from './presets'
+import type { LedLevel, ProPreset } from './presets'
 import { EXTRA_RAM_INIT, EXTRA_RAM_SOURCE, generateLinkerScript } from '../build/linkerGen'
 import { serializeProject } from './serialize'
 import { coreHasItm, swoMainC } from '../../../shared/pro/swoCode'
+import { listChips } from '../../../shared/pro/chipdb'
 
 export type ProTemplate = 'empty' | 'blink' | 'swo'
+export interface BlinkOptions { gpio: string; active: LedLevel }
 export const PRO_TEMPLATES: { id: ProTemplate; title: string; hint: string }[] = [
   { id: 'blink', title: 'Мигание светодиодом', hint: 'Прямая работа с регистрами через CMSIS, без HAL' },
   { id: 'swo', title: 'printf через SWO', hint: 'Текст из программы во вкладке «SWO» (ITM, Cortex-M3 и новее; нужен вывод SWO программатора)' },
   { id: 'empty', title: 'Пустой проект', hint: 'Только main.c с подключением CMSIS-заголовка' }
 ]
 
-/** Шаблон «printf через SWO» требует ITM: у Cortex-M0 и M0+ его нет. */
-export const templateSupported = (t: ProTemplate, p: ProPreset): boolean => t !== 'swo' || coreHasItm(p.core)
+const gpioClockRegister: Record<string, string | undefined> = {
+  STM32F0: 'AHBENR', STM32F1: 'APB2ENR', STM32F3: 'AHBENR', STM32F4: 'AHB1ENR',
+  STM32G4: 'AHB2ENR', STM32H7: 'AHB4ENR', STM32L0: 'IOPENR', STM32L1: 'AHBENR', STM32L4: 'AHB2ENR'
+}
+
+export function blinkGpios(p: ProPreset): string[] {
+  const pins = listChips().find((chip) => chip.name === p.chip)?.packages[0]?.pins ?? []
+  return [...new Set(pins.filter(([, name, type]) => type === 'io' && /^P[A-K](?:[0-9]|1[0-5])$/.test(name)).map(([, name]) => name))]
+    .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+}
+
+export function defaultBlinkGpio(gpios: string[]): string {
+  return gpios.includes('PA5') ? 'PA5' : gpios[0] ?? ''
+}
+
+export function templateUnavailableReason(t: ProTemplate, p: ProPreset): string | null {
+  if (t === 'blink' && (!gpioClockRegister[p.family] || (!p.led && !blinkGpios(p).length))) return 'Для этого чипа нет данных о выводах GPIO.'
+  if (t === 'swo' && !coreHasItm(p.core)) return 'У ядра этого чипа нет блока ITM.'
+  return null
+}
+
+export const templateSupported = (t: ProTemplate, p: ProPreset): boolean => templateUnavailableReason(t, p) === null
 
 const emptyMain = (p: ProPreset): string => `// Проект: пустой каркас. Кристалл ${p.chip}.
 // CMSIS-заголовок устройства: определяет регистры (RCC, GPIOx …) и макросы битов.
@@ -26,46 +48,69 @@ int main(void)
 }
 `
 
-function blinkMain(p: ProPreset): string {
-  const { port, pin, on, name } = p.led
+/** Проверяем параметры до создания папки и перед подстановкой в код. */
+export function blinkOptionsError(p: ProPreset, options: unknown): string | null {
+  if (options === undefined) return null
+  const value = options as Partial<BlinkOptions> | null
+  if (!value || !value.gpio || !blinkGpios(p).includes(value.gpio)) return 'Выберите GPIO светодиода из списка выводов чипа.'
+  if (value.active !== 'low' && value.active !== 'high') return 'Выберите уровень включения светодиода.'
+  return null
+}
+
+function blinkMain(p: ProPreset, options?: BlinkOptions): string {
+  const configured = options ?? { gpio: defaultBlinkGpio(blinkGpios(p)), active: 'high' }
+  const led = !options && p.led ? p.led : { port: configured.gpio[1], pin: Number(configured.gpio.slice(2)), on: configured.active, name: configured.gpio }
+  const { port, pin, on, name } = led
   const gpio = `GPIO${port}`
-  let init: string
-  if (p.series === 'F1') {
+  const bus = gpioClockRegister[p.family]
+  const f1 = p.family === 'STM32F1'
+  const clock = `RCC_${bus}_${f1 ? 'IOP' : 'GPIO'}${port}EN`
+  const lit = `${gpio}->BSRR = (1u << ${on === 'low' ? pin + 16 : pin}u)`
+  const dark = `${gpio}->BSRR = (1u << ${on === 'low' ? pin : pin + 16}u)`
+  let mode: string
+  if (f1) {
     const reg = pin < 8 ? 'CRL' : 'CRH'
     const sh = (pin % 8) * 4
-    init = `    RCC->APB2ENR |= RCC_APB2ENR_IOP${port}EN;      // тактирование порта ${port}
-    (void)RCC->APB2ENR;                              // дождаться включения тактирования
-    // Режим вывода: MODE = 10 (2 МГц), CNF = 00 (двухтактный выход общего назначения)
+    mode = `    // MODE = 10 (2 МГц), CNF = 00 (двухтактный выход)
     ${gpio}->${reg} = (${gpio}->${reg} & ~(0xFu << ${sh})) | (0x2u << ${sh});`
   } else {
-    const bus = p.series === 'F4' ? 'AHB1ENR' : p.series === 'F3' || p.series === 'L1' ? 'AHBENR' : 'AHB2ENR'
-    init = `    RCC->${bus} |= RCC_${bus}_GPIO${port}EN;       // тактирование порта ${port}
-    (void)RCC->${bus};                                // дождаться включения тактирования
-    // Режим вывода: MODER = 01
+    mode = `    // MODER = 01 (выход)
     ${gpio}->MODER = (${gpio}->MODER & ~(3u << ${pin * 2}u)) | (1u << ${pin * 2}u);`
   }
-  const lit = on === 'low' ? `${gpio}->BSRR = (1u << (${pin} + 16u))` : `${gpio}->BSRR = (1u << ${pin}u)`
-  const dark = on === 'low' ? `${gpio}->BSRR = (1u << ${pin}u)` : `${gpio}->BSRR = (1u << (${pin} + 16u))`
   return `// Мигание светодиодом ${name} (${p.board}, ${p.chip}). Светодиод включается ${on === 'low' ? 'низким' : 'высоким'} уровнем.
-// Работа напрямую с регистрами через CMSIS. Задержка — пустой цикл: частота не настроена, ядро работает от внутреннего генератора.
+// GPIO через CMSIS. SysTick отсчитывает миллисекунды.
 #include "${p.header}"
 #include <stdint.h>
 
-static void delay(volatile uint32_t n)
+static volatile uint32_t ticks_ms;
+
+void SysTick_Handler(void)
 {
-    while (n--) {
+    ++ticks_ms;
+}
+
+static void delay_ms(uint32_t duration)
+{
+    const uint32_t start = ticks_ms;
+    while ((uint32_t)(ticks_ms - start) < duration) {
     }
 }
 
 int main(void)
 {
-${init}
+    RCC->${bus} |= ${clock};
+    (void)RCC->${bus};
+    ${dark};
+${mode}
+
+    SystemCoreClockUpdate();
+    SysTick_Config(SystemCoreClock / 1000u);
 
     for (;;) {
         ${lit};
-        delay(400000u);
+        delay_ms(500u);
         ${dark};
-        delay(400000u);
+        delay_ms(500u);
     }
 }
 `
@@ -84,12 +129,13 @@ const startupStub = (p: Pick<ProPreset, 'chip' | 'startup'>): string => `/* ${ST
    скачивание пакета поддержки чипа — IDE проверит файлы по контрольным суммам и подставит их в проект. */
 `
 
-export function scaffoldFiles(name: string, p: ProPreset, template: ProTemplate): Record<string, string> {
-  if (!templateSupported(template, p)) throw new Error('Шаблон недоступен для ядра ' + p.core + ': у него нет блока ITM.')
+export function scaffoldFiles(name: string, p: ProPreset, template: ProTemplate, blink?: BlinkOptions): Record<string, string> {
+  const unavailable = templateUnavailableReason(template, p) ?? (template === 'blink' ? blinkOptionsError(p, blink) : null)
+  if (unavailable) throw new Error(unavailable)
   const project = defaultProject(name, p)
   return {
     'avride.project.json': serializeProject(project),
-    'src/main.c': template === 'blink' ? blinkMain(p) : template === 'swo' ? swoMainC(p.header, p.chip, p.board) : emptyMain(p),
+    'src/main.c': template === 'blink' ? blinkMain(p, blink) : template === 'swo' ? swoMainC(p.header, p.chip, p.board) : emptyMain(p),
     ...(project.target.memory.extra?.length ? { [EXTRA_RAM_INIT]: EXTRA_RAM_SOURCE } : {}),
     'include/README.txt': 'Заголовочные файлы проекта.\nЭта папка указана в includes файла avride.project.json.\n',
     [startupPathOf(p)]: startupStub(p),

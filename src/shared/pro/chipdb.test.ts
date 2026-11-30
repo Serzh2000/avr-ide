@@ -96,9 +96,9 @@ test('запросы: сигнал, аналоговые каналы, поис�
   assert.ok(pinFunctions('stm32f103c8', 'PB6').some((f) => f[0] === 'USART1_TX' && f[2] === 'USART1_ENABLE'))
   assert.ok(pinFunctions('stm32f103c8', 'PA9').some((f) => f[0] === 'USART1_TX' && f[2] === undefined))
   assert.ok(analogChannels(f1).some((a) => a.pin === 'PA0' && a.signal === 'ADC1_IN0'))
-  assert.deepEqual(searchChips('lqfp48').map((c) => c.id), ['stm32f103c8'])
+  assert.deepEqual(searchChips('lqfp48').map((c) => c.id), ['stm32f103c8', 'stm32f103cb'])
   assert.ok(searchChips('cortex-m7').some((c) => c.id === 'stm32h743zi'))
-  assert.equal(searchChips('stm32f4 wlcsp').length, 2)
+  assert.deepEqual(searchChips('stm32f4 wlcsp').map((c) => c.id), ['stm32f401ce', 'stm32f411ce', 'stm32f411cc'])
   assert.deepEqual(pinFunctions('нет', 'PA0'), [])
 })
 

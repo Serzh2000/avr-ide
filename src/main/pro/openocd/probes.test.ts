@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { parsePnp } from './probes'
+import { canFlashWithProbe } from '../../../shared/pro/programmers'
 
 const V21 = [
   { PNPDeviceID: 'USB\\VID_0483&PID_374B\\066DFF485054877267163321', Name: 'Составное USB устройство', ConfigManagerErrorCode: 0, Service: 'usbccgp' },
@@ -17,6 +18,18 @@ test('ST-Link V2-1: серийный номер, виртуальный COM, д�
 test('ST-Link V2 («свисток»): один объект JSON, без COM-порта', () => {
   const p = parsePnp(JSON.stringify({ PNPDeviceID: 'USB\\VID_0483&PID_3748\\57FF72064965525123461387', ConfigManagerErrorCode: 0, Service: 'WinUSB' }))
   assert.deepEqual([p[0].name, p[0].vcp, p[0].driver], ['ST-Link V2', false, 'ok'])
+})
+
+test('ST-Link V2 без серийного номера привязан к экземпляру USB и годится для записи, если он один', () => {
+  const first = { PNPDeviceID: 'USB\\VID_0483&PID_3748\\5&ABCDEF01&0&1', Service: 'WinUSB' }
+  const second = { ...first, PNPDeviceID: 'USB\\VID_0483&PID_3748\\5&ABCDEF01&0&2' }
+  const [a, b] = parsePnp(JSON.stringify([first, second]))
+  assert.equal(a.serial, undefined)
+  assert.notEqual(a.id, b.id)
+  assert.equal(parsePnp(JSON.stringify([second, first]))[1].id, a.id)
+  assert.equal(canFlashWithProbe(a, [a]), true)
+  assert.equal(canFlashWithProbe(a, [a, b]), false)
+  assert.equal(canFlashWithProbe({ ...a, driver: 'missing' }, [a]), false)
 })
 
 test('нет драйвера: код 28 Диспетчера устройств', () => {

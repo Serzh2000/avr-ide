@@ -39,6 +39,11 @@ function bestRow(rows: BoardRow[]): BoardRow | undefined {
     (GROUP_RANK[groupOf(a.fqbn)] - GROUP_RANK[groupOf(b.fqbn)]) || sortRows(a, b))[0]
 }
 
+function matchesBoardQuery(row: BoardRow, query: string): boolean {
+  const searchable = `${row.name} ${row.fqbn}`.toLowerCase()
+  return query.toLowerCase().split(/\s+/).every((word) => searchable.includes(word))
+}
+
 function Steps({ step }: { step: 1 | 2 }): ReactNode {
   const item = (n: 1 | 2, label: string): ReactNode => (
     <li className={'wz-step' + (step === n ? ' on' : step > n ? ' done' : '')} aria-current={step === n ? 'step' : undefined}>
@@ -228,7 +233,7 @@ function BoardStep({ sel, setSel }: { sel: string; setSel: (f: string) => void }
   const rows = useBoardRows()
   const status = useBuild((s) => s.status)
   const cores = useBuild((s) => s.cores)
-  const [q, setQ] = useState('')
+  const [q, setQ] = useState(() => useUi.getState().wizardQuery)
   const [open, setOpen] = useState<Set<string>>(new Set())
   // Пока открыт блок «Параметры», подсказки об источниках скрыты — списку плат нужно место
   const [optsOpen, setOptsOpen] = useState(false)
@@ -236,8 +241,7 @@ function BoardStep({ sel, setSel }: { sel: string; setSel: (f: string) => void }
   useEffect(() => { input.current?.focus() }, [])
 
   const loading = !status || (status.found && cores === null)
-  const tokens = q.toLowerCase().split(/\s+/).filter(Boolean)
-  const shown = rows.filter((r) => tokens.every((t) => (r.name + ' ' + r.fqbn).toLowerCase().includes(t)))
+  const shown = rows.filter((r) => matchesBoardQuery(r, q))
   const groups = useMemo(() => {
     const gs = GROUP_ORDER.map((g) => ({ g, items: shown.filter((r) => groupOf(r.fqbn) === g).sort(sortRows) })).filter((x) => x.items.length)
     // Группы с установленными ядрами — выше; внутри каждой — порядок ESP32, ESP8266, AVR, Другие
@@ -373,8 +377,9 @@ function Wizard(): ReactNode {
   const close = (): void => useUi.getState().setWizard(false)
   const rows = useBoardRows()
   const curFqbn = useUi((s) => s.fqbn)
+  const query = useUi((s) => s.wizardQuery)
   const [step, setStep] = useState<1 | 2>(1)
-  const [fqbn, setFqbnState] = useState(curFqbn || 'arduino:avr:uno')
+  const [fqbn, setFqbnState] = useState(query ? '' : curFqbn || 'arduino:avr:uno')
   const [chosen, setChosen] = useState(false)
   const setFqbn = (f: string): void => {
     if (coreOf(f) !== coreOf(fqbn) && !useSetup.getState().running) useSetup.setState({ steps: [], error: null })
@@ -384,11 +389,16 @@ function Wizard(): ReactNode {
   // Пока пользователь не выбирал сам: если прошлая плата без ядра — предлагаем первую из установленных
   useEffect(() => {
     if (chosen) return
+    if (query) {
+      const matching = rows.filter((r) => matchesBoardQuery(r, query))
+      setFqbnState((bestRow(matching) ?? matching[0])?.fqbn ?? '')
+      return
+    }
     const preferred = curFqbn || 'arduino:avr:uno'
     if (matchRow(rows, preferred)?.installed) { setFqbnState(preferred); return }
     const best = bestRow(rows)
     if (best) setFqbnState(best.fqbn)
-  }, [rows, chosen, curFqbn])
+  }, [rows, chosen, curFqbn, query])
   const [name, setName] = useState('')
   const [mode, setMode] = useState<'code' | 'blocks'>(() => { try { return localStorage.getItem('avride.newProjectMode') === 'blocks' ? 'blocks' : 'code' } catch { return 'code' } })
   const [touched, setTouched] = useState(false)

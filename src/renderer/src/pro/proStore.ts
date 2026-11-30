@@ -83,6 +83,7 @@ useProject.subscribe((s, previous) => {
   if (s.projectRevision === previous.projectRevision) return
   ++requestId
   const proMode = s.kind === 'stm32'
+  useUi.getState().closeFlash()
   useProStore.setState({ proMode, project: null, manifestHash: null, projectError: null })
   if (!s.root) return
   fixSideView(proMode)

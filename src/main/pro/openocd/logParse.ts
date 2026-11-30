@@ -39,6 +39,9 @@ export interface FlashError {
   title: string
   /** Что делать */
   hint: string
+  /** Вариант из базы, если он один для обнаруженной линейки и ёмкости Flash. */
+  suggestedChip?: string
+  suggestedQuery?: string
 }
 
 const E = (kind: FlashErrorKind, title: string, hint: string): FlashError => ({ kind, title, hint })

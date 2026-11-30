@@ -363,7 +363,7 @@ test('мастер: проекты из базы чипов собираются
     assert.ok(p, chip)
     const files = scaffoldFiles('X', p, 'blink')
     const src = files['src/main.c']
-    assert.match(src, p.series === 'F3' || p.series === 'L1' ? /RCC->AHBENR \|= RCC_AHBENR_GPIO/ : /RCC->AHB2ENR \|= RCC_AHB2ENR_GPIO/, chip)
+    assert.match(src, p.family === 'STM32F3' || p.family === 'STM32L1' ? /RCC->AHBENR \|= RCC_AHBENR_GPIO/ : /RCC->AHB2ENR \|= RCC_AHB2ENR_GPIO/, chip)
     assert.match(files[`linker/${chip}_FLASH.ld`], /MEMORY/)
     const json = JSON.parse(files['avride.project.json']) as { defines: string[]; sources: string[]; includes: string[]; target: { memory: { ram: { origin: string } } } }
     assert.ok(json.defines[0] === getChip(chip.toLowerCase().replace(/[a-z]\d$/, ''))!.files.define)
