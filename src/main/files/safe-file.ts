@@ -167,13 +167,12 @@ export async function withFileLock<T>(path: string, run: (canonical: string) => 
   }
 }
 
-async function windowsFileOperation(from: string, to: string, operation: 'move' | 'directory' | 'replace' | 'case', previous?: Buffer): Promise<void> {
+async function windowsFileOperation(from: string, to: string, operation: 'move' | 'directory' | 'replace', previous?: Buffer): Promise<void> {
   const exe = powerShell()
   const backup = join(dirname(to), '.avride-conflict-' + randomUUID() + '.bak')
   const command = {
     move: '[IO.File]::Move($env:AVRIDE_FILE_FROM, $env:AVRIDE_FILE_TO)',
     directory: '[IO.Directory]::Move($env:AVRIDE_FILE_FROM, $env:AVRIDE_FILE_TO)',
-    case: '[IO.File]::Move($env:AVRIDE_FILE_FROM, $env:AVRIDE_FILE_TO)',
     replace: [
       '$p = $env:AVRIDE_FILE_TO',
       'if ([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) { exit 3 }',
@@ -198,7 +197,7 @@ async function windowsFileOperation(from: string, to: string, operation: 'move' 
       if ((e as { code?: unknown }).code === 3) throw new Error('Файл изменился на диске. Правки остались в редакторе.')
       throw new Error('Не удалось безопасно заменить файл. Проверьте права и закройте программы, которые его используют.', { cause: e })
     }
-    if (operation !== 'case' && await lstat(to).catch(() => null)) {
+    if (await lstat(to).catch(() => null)) {
       throw Object.assign(new Error('Файл или папка с таким именем уже существует.'), { code: 'EEXIST' })
     }
     throw new Error('Не удалось переместить файл или папку.', { cause: e })
@@ -272,8 +271,23 @@ export async function moveNoReplace(from: string, to: string, changeCase = false
     if (target) {
       const entries = await readdir(dirname(to))
       if (target.dev !== source.dev || target.ino !== source.ino || entries.includes(basename(to))) throw exists()
-      if (process.platform === 'win32' && source.isFile()) await windowsFileOperation(from, to, 'case')
-      else await rename(from, to)
+    }
+    if (process.platform === 'win32' && source.isFile()) {
+      // Прямой File.Move может считать имена с разным регистром одним и тем же путём.
+      const intermediate = join(dirname(from), '.avride-rename-' + randomUUID())
+      await windowsFileOperation(from, intermediate, 'move')
+      try {
+        await windowsFileOperation(intermediate, to, 'move')
+      } catch (error) {
+        try { await windowsFileOperation(intermediate, from, 'move') } catch (rollback) {
+          throw new Error('Не удалось вернуть исходное имя. Файл сохранён как «' + basename(intermediate) + '».', { cause: rollback })
+        }
+        throw error
+      }
+      return
+    }
+    if (target) {
+      await rename(from, to)
       return
     }
   }
